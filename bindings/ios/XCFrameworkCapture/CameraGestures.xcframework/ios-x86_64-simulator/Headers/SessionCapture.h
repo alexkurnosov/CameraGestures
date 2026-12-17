@@ -286,6 +286,106 @@ size_t cg_session_reader_find_telemetry(cg_session_reader_ref reader, double t);
 size_t      cg_session_reader_event_count(cg_session_reader_ref reader);
 const char* cg_session_reader_event_json(cg_session_reader_ref reader, size_t i);
 
+/* -------------------------------------------------------------------------
+ * Replay — run a recorded session through a fresh recognizer and compare its
+ * decisions with the recorded ones.
+ *
+ * The replay builds a recognizer with the session's recorded config and
+ * Phase-2 bypass, loads its own copy of the models, and feeds every shot in
+ * the recorded order (the order of the telemetry rows). Timers tick the way
+ * the replay rig ticks them:
+ *   - after each shot, at that shot's timestamp;
+ *   - at each recorded binding "gate_reset" event, at the event's time, and
+ *     then the gate is reset. The reset goes before the first shot at or
+ *     after the event's time; resets after the last shot are applied at the
+ *     end.
+ * Nothing ticks after the last input. A live recognizer ticks on the wall
+ * clock, which runs ahead of shot timestamps by the landmark detector's
+ * processing time, so a device commit fired by T_commit or T_min_buffer
+ * usually fires a few shots earlier live than in the replay.
+ *
+ * Gate enable, Phase-2 bypass and model changes made during the session are
+ * not recorded; the replay keeps the values from the start.
+ *
+ * Divergence: replayed row i is compared with recorded row i, field by field
+ * and exactly. Core events are compared as JSON objects, every member except
+ * "t", in order, per unit: a run of consecutive rows with the same timestamp
+ * and track (on a device almost always one row; corpus films repeat frame
+ * times). An event belongs to a row as follows:
+ *   - made by a shot: that shot's row, found in the recording by timestamp
+ *     and track;
+ *   - fired outside a shot (a commit fired by a timer, the events of that
+ *     commit, a cycle ended by an external reset): the row before it, found
+ *     in the recording by timestamp and track, or else the last row at or
+ *     before its time.
+ * A unit whose events differ marks its first row. Each run of consecutive
+ * rows that differ is one divergence. Binding and recorder events are not
+ * compared: the replay runs the library only.
+ * ---------------------------------------------------------------------------- */
+
+typedef struct cg_session_replay_s* cg_session_replay_ref;
+
+/* What differed in a divergence (bit mask). */
+typedef enum cg_session_divergence_field {
+    CG_DIVERGENCE_GATE       = 1 << 0, /* gate_open or gate_enabled */
+    CG_DIVERGENCE_BUFFER     = 1 << 1, /* buffer_count */
+    CG_DIVERGENCE_RAW_ENERGY = 1 << 2, /* raw_energy or its valid flag */
+    CG_DIVERGENCE_HOLD       = 1 << 3, /* smoothed energy, its valid flag, or the hold run */
+    CG_DIVERGENCE_DEADLINES  = 1 << 4, /* commit_deadline or min_buffer_deadline */
+    CG_DIVERGENCE_EVENTS     = 1 << 5  /* the core events before the row */
+} cg_session_divergence_field;
+
+typedef struct cg_session_divergence {
+    size_t   first_row;  /* telemetry row index where the run starts */
+    size_t   row_count;  /* rows in the run */
+    double   start;      /* timestamp of the first row */
+    double   end;        /* timestamp of the last row */
+    int32_t  track_index;/* track of the first row */
+    uint32_t fields;     /* cg_session_divergence_field bits, over the whole run */
+} cg_session_divergence;
+
+/* Model files that differ from the recording (bit mask). */
+typedef enum cg_session_replay_model_file {
+    CG_REPLAY_GESTURE_MODEL = 1 << 0,
+    CG_REPLAY_GESTURE_IDS   = 1 << 1,
+    CG_REPLAY_POSE_MODEL    = 1 << 2,
+    CG_REPLAY_POSE_MANIFEST = 1 << 3
+} cg_session_replay_model_file;
+
+/* Replays the whole session and keeps the result in memory.
+ * files: the models to replay with; may be NULL for no models. The gesture
+ *   model needs gesture_ids (a JSON array in the model's output order); the
+ *   pose model needs pose_manifest. preprocessor is ignored.
+ * Returns NULL on failure and writes the reason to error_buf (may be NULL):
+ * a session recorded without a recognizer config, a model that fails to
+ * load, or rows and shots that do not line up. Models that differ from the
+ * recording are not a failure; see cg_session_replay_model_mismatch. */
+cg_session_replay_ref cg_session_replay_run(cg_session_reader_ref         reader,
+                                            const cg_session_model_files* files,
+                                            char*                         error_buf,
+                                            size_t                        error_buf_len);
+void cg_session_replay_destroy(cg_session_replay_ref replay);
+
+/* cg_session_replay_model_file bits: a file given now and not recorded, or the
+ * reverse, or a different SHA-256. 0 = the same models. */
+int cg_session_replay_model_mismatch(cg_session_replay_ref replay);
+
+/* The replayed rows, one per recorded row, in the same order. */
+size_t cg_session_replay_telemetry_count(cg_session_replay_ref replay);
+size_t cg_session_replay_read_telemetry(cg_session_replay_ref replay,
+                                        size_t first, size_t count,
+                                        cg_frame_telemetry* out);
+
+/* The replayed core events, as events.jsonl lines ("source": "core"), in
+ * emission order. Returns NULL when i is out of range. */
+size_t      cg_session_replay_event_count(cg_session_replay_ref replay);
+const char* cg_session_replay_event_json(cg_session_replay_ref replay, size_t i);
+
+/* Divergences in row order. get returns 0 when i is out of range. */
+size_t cg_session_replay_divergence_count(cg_session_replay_ref replay);
+int    cg_session_replay_get_divergence(cg_session_replay_ref   replay, size_t i,
+                                        cg_session_divergence* out);
+
 #ifdef __cplusplus
 }
 #endif

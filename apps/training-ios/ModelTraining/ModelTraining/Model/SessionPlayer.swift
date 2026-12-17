@@ -44,6 +44,37 @@ final class SessionPlayer: NSObject, ObservableObject, Identifiable {
     /// The library's decisions, on the playhead's time axis. Nil until loaded.
     @Published private(set) var layers: SessionLayers?
 
+    enum ReplayState {
+        case notRun, running, failed(String), done(ReplayResult)
+    }
+
+    struct ReplayResult: Sendable {
+        let layers: SessionLayers
+        /// On the playhead's time axis, in row order.
+        let divergences: [Divergence]
+        let rowCount: Int
+        /// Names of the model files that differ from the recording.
+        let differingModelFiles: [String]
+    }
+
+    struct Divergence: Sendable {
+        let start: TimeInterval
+        let end: TimeInterval
+        let rowCount: Int
+        let fields: SessionDivergence.Fields
+    }
+
+    /// The session run again through the library with the installed models.
+    @Published private(set) var replay: ReplayState = .notRun
+    /// The charts show the replayed decisions instead of the recorded ones.
+    @Published var showsReplayed = false
+
+    /// The layers the charts show.
+    var shownLayers: SessionLayers? {
+        if showsReplayed, case .done(let result) = replay { return result.layers }
+        return layers
+    }
+
     /// Nil when the session has no video.
     let video: SessionVideoInfo?
     let avPlayer: AVPlayer?
@@ -57,6 +88,9 @@ final class SessionPlayer: NSObject, ObservableObject, Identifiable {
     @Published private(set) var videoError: String?
 
     private let reader: SessionReader
+    private let url: URL
+    /// The models a replay runs with: the ones installed now.
+    private let modelFiles: SessionModelFiles
     private let startTime: TimeInterval
     private var displayLink: CADisplayLink?
     private var anchorWallTime: CFTimeInterval = 0
@@ -70,11 +104,13 @@ final class SessionPlayer: NSObject, ObservableObject, Identifiable {
     private var seekInFlight = false
     private var pendingSeek: CMTime?
 
-    init(url: URL) throws {
+    init(url: URL, modelFiles: SessionModelFiles) throws {
         let reader = try SessionReader(url: url)
         let range = reader.timeRange ?? 0...0
         let tracks = reader.handTracks
         self.reader = reader
+        self.url = url
+        self.modelFiles = modelFiles
         self.name = url.deletingPathExtension().lastPathComponent
         self.startTime = range.lowerBound
         self.duration = range.upperBound - range.lowerBound
@@ -104,6 +140,39 @@ final class SessionPlayer: NSObject, ObservableObject, Identifiable {
         }
         if let video, let item = avPlayer?.currentItem {
             Task { await loadVideo(video, item: item, url: url) }
+        }
+    }
+
+    // MARK: - Replay
+
+    /// Runs the replay in the background. It loads its own copy of the models,
+    /// so a running recognizer is not disturbed.
+    func runReplay() {
+        if case .running = replay { return }
+        replay = .running
+        let url = url, files = modelFiles, start = startTime
+        Task {
+            replay = await Task.detached { () -> ReplayState in
+                do {
+                    // A second reader, because a reader must stay on one thread.
+                    let reader = try SessionReader(url: url)
+                    let result = try SessionReplay(reader: reader, modelFiles: files)
+                    let layers = SessionLayers(rows: result.rows, events: result.events,
+                                               config: reader.config, hasPoseModel: reader.hasPoseModel,
+                                               start: start)
+                    let divergences = result.divergences.map {
+                        Divergence(start: $0.start - start, end: $0.end - start,
+                                   rowCount: $0.rowCount, fields: $0.fields)
+                    }
+                    return .done(ReplayResult(layers: layers, divergences: divergences,
+                                              rowCount: result.rows.count,
+                                              differingModelFiles: result.differingModelFiles))
+                } catch SessionReplayError.failed(let message) {
+                    return .failed(message)
+                } catch {
+                    return .failed("\(error)")
+                }
+            }.value
         }
     }
 

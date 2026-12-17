@@ -1,5 +1,6 @@
 /*
- * test_session.cpp — session capture Stage 2: recorder, manifest, reader.
+ * test_session.cpp — session capture Stage 2: recorder, manifest, reader;
+ * Stage 10: replay and divergence.
  *
  * Sessions are written to a scratch directory under testing::TempDir() and
  * read back through the public C API. The recognizer runs without a model:
@@ -985,4 +986,217 @@ TEST(SessionCaptureDegraded, NoCheckWithoutPtsOrWithoutANominalRate) {
         cg_session_recorder_destroy(rec);
         EXPECT_TRUE(recorderEvents(tmp.bundle()).empty()) << "known_fps=" << known_fps;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Session capture Stage 10: replay and divergence
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Records a feed like recordFeed, and resets the gate between shots
+// reset_before - 1 and reset_before, the way a live binding would: the timer
+// has run up to the reset. record_reset: also write the binding event.
+void recordFeedWithReset(const std::string& bundle, const Feed& feed,
+                         size_t reset_before, bool record_reset) {
+    cg_recognizer_config cfg = gateConfig();
+    cg_recognizer_ref rec = cg_recognizer_create(&cfg, nullptr);
+    cg_session_recorder_ref r = cg_session_recorder_create(bundle.c_str());
+    ASSERT_EQ(cg_session_recorder_start(r, rec, nullptr, nullptr), 1);
+    for (size_t i = 0; i < feed.shots.size(); ++i) {
+        const auto& s = feed.shots[i];
+        if (i == reset_before) {
+            const double t = (feed.shots[i - 1].shot.timestamp + s.shot.timestamp) / 2;
+            cg_recognizer_tick_timers(rec, t);
+            cg_recognizer_reset_gate(rec);
+            if (record_reset) {
+                ASSERT_EQ(cg_session_recorder_append_binding_event(
+                    r, t, "gate_reset", "{\"reason\":\"external\"}"), 1);
+            }
+        }
+        cg_session_recorder_record_shot(r, &s);
+        cg_recognizer_process_shot(rec, &s.shot);
+        cg_recognizer_tick_timers(rec, s.shot.timestamp);
+    }
+    ASSERT_EQ(cg_session_recorder_stop(r), 1);
+    cg_session_recorder_destroy(r);
+    cg_recognizer_destroy(rec);
+}
+
+cg_session_replay_ref replayOrFail(cg_session_reader_ref rd) {
+    char err[512] = "";
+    cg_session_replay_ref rp = cg_session_replay_run(rd, nullptr, err, sizeof(err));
+    EXPECT_NE(rp, nullptr) << err;
+    return rp;
+}
+
+std::vector<cg_frame_telemetry> replayedRows(cg_session_replay_ref rp) {
+    std::vector<cg_frame_telemetry> out(cg_session_replay_telemetry_count(rp));
+    out.resize(cg_session_replay_read_telemetry(rp, 0, out.size(), out.data()));
+    return out;
+}
+
+std::vector<std::string> replayedEvents(cg_session_replay_ref rp) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < cg_session_replay_event_count(rp); ++i) {
+        out.push_back(cg_session_replay_event_json(rp, i));
+    }
+    return out;
+}
+
+std::vector<cg_session_divergence> divergences(cg_session_replay_ref rp) {
+    std::vector<cg_session_divergence> out(cg_session_replay_divergence_count(rp));
+    for (size_t i = 0; i < out.size(); ++i) cg_session_replay_get_divergence(rp, i, &out[i]);
+    return out;
+}
+
+size_t coreEventCount(cg_session_reader_ref rd) {
+    size_t n = 0;
+    for (size_t i = 0; i < cg_session_reader_event_count(rd); ++i) {
+        if (json::parse(cg_session_reader_event_json(rd, i)).value("source", "") == "core") ++n;
+    }
+    return n;
+}
+
+// First feed index at which the gate has been open for a few shots, so a
+// reset there ends a cycle.
+size_t gateOpenIndex(const Feed& feed) {
+    const Reference ref = referenceRun(feed);
+    for (size_t i = 0; i < ref.rows.size(); ++i) {
+        // Between two camera frames: a live reset cannot fall between the
+        // hands of one frame, which share a timestamp.
+        if (ref.rows[i].gate_open && i + 4 < ref.rows.size() && ref.rows[i + 3].gate_open
+                && feed.shots[i + 2].shot.timestamp < feed.shots[i + 3].shot.timestamp) {
+            return i + 3;
+        }
+    }
+    ADD_FAILURE() << "the feed never opens the gate";
+    return 1;
+}
+
+} // namespace
+
+TEST(SessionReplay, CleanSessionReplaysToTheRecordedDecisions) {
+    ScratchDir tmp;
+    const Feed feed = motionFeed(600, 21, /*two_hands=*/true);
+    ASSERT_TRUE(recordFeed(tmp.bundle(), feed, 64));
+    cg_session_reader_ref rd = openOrFail(tmp.bundle());
+    ASSERT_NE(rd, nullptr);
+    cg_session_replay_ref rp = replayOrFail(rd);
+    ASSERT_NE(rp, nullptr);
+
+    EXPECT_EQ(cg_session_replay_model_mismatch(rp), 0);
+    EXPECT_EQ(cg_session_replay_divergence_count(rp), 0u);
+    const auto recorded = readAllRows(rd);
+    const auto replayed = replayedRows(rp);
+    ASSERT_EQ(replayed.size(), recorded.size());
+    for (size_t i = 0; i < recorded.size(); ++i) {
+        ASSERT_TRUE(rowsEqual(replayed[i], recorded[i])) << "row " << i;
+    }
+    EXPECT_EQ(cg_session_replay_event_count(rp), coreEventCount(rd));
+    EXPECT_GT(cg_session_replay_event_count(rp), 0u);
+
+    cg_session_replay_destroy(rp);
+    cg_session_reader_close(rd);
+}
+
+TEST(SessionReplay, ReplayIsDeterministic) {
+    ScratchDir tmp;
+    const Feed feed = motionFeed(400, 5, /*two_hands=*/true);
+    recordFeedWithReset(tmp.bundle(), feed, gateOpenIndex(feed), /*record_reset=*/false);
+    cg_session_reader_ref rd = openOrFail(tmp.bundle());
+    ASSERT_NE(rd, nullptr);
+    cg_session_replay_ref a = replayOrFail(rd);
+    cg_session_replay_ref b = replayOrFail(rd);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+
+    const auto ra = replayedRows(a), rb = replayedRows(b);
+    ASSERT_EQ(ra.size(), rb.size());
+    for (size_t i = 0; i < ra.size(); ++i) ASSERT_TRUE(rowsEqual(ra[i], rb[i])) << "row " << i;
+    EXPECT_EQ(replayedEvents(a), replayedEvents(b));
+    const auto da = divergences(a), db = divergences(b);
+    ASSERT_EQ(da.size(), db.size());
+    ASSERT_FALSE(da.empty()); // the unrecorded reset diverges, the same way both times
+    for (size_t i = 0; i < da.size(); ++i) EXPECT_TRUE(sameBits(da[i], db[i])) << "divergence " << i;
+
+    cg_session_replay_destroy(a);
+    cg_session_replay_destroy(b);
+    cg_session_reader_close(rd);
+}
+
+TEST(SessionReplay, RecordedGateResetIsReplayed) {
+    ScratchDir tmp;
+    const Feed feed = motionFeed(400, 9, /*two_hands=*/true);
+    recordFeedWithReset(tmp.bundle(), feed, gateOpenIndex(feed), /*record_reset=*/true);
+    cg_session_reader_ref rd = openOrFail(tmp.bundle());
+    ASSERT_NE(rd, nullptr);
+    cg_session_replay_ref rp = replayOrFail(rd);
+    ASSERT_NE(rp, nullptr);
+    EXPECT_EQ(cg_session_replay_divergence_count(rp), 0u);
+    EXPECT_EQ(cg_session_replay_event_count(rp), coreEventCount(rd));
+    cg_session_replay_destroy(rp);
+    cg_session_reader_close(rd);
+}
+
+TEST(SessionReplay, UnrecordedResetIsMarkedAtTheRowItFollows) {
+    ScratchDir tmp;
+    const Feed feed = motionFeed(400, 9, /*two_hands=*/true);
+    const size_t k = gateOpenIndex(feed);
+    recordFeedWithReset(tmp.bundle(), feed, k, /*record_reset=*/false);
+    cg_session_reader_ref rd = openOrFail(tmp.bundle());
+    ASSERT_NE(rd, nullptr);
+    cg_session_replay_ref rp = replayOrFail(rd);
+    ASSERT_NE(rp, nullptr);
+
+    const auto d = divergences(rp);
+    ASSERT_FALSE(d.empty());
+    // Rows are in feed order, so row k is shot k. The recorded cycle end of
+    // the reset belongs to the row before it, k - 1; from row k on, the gate
+    // is closed live and still open in the replay.
+    EXPECT_EQ(d[0].first_row, k - 1);
+    EXPECT_GE(d[0].row_count, 2u);
+    EXPECT_TRUE(sameBits(d[0].start, feed.shots[k - 1].shot.timestamp));
+    EXPECT_EQ(d[0].track_index, feed.shots[k - 1].track_index);
+    EXPECT_TRUE(d[0].fields & CG_DIVERGENCE_EVENTS);
+    EXPECT_TRUE(d[0].fields & CG_DIVERGENCE_GATE);
+    cg_session_replay_destroy(rp);
+    cg_session_reader_close(rd);
+}
+
+TEST(SessionReplay, DifferentModelsAreReportedAndTheReplayStillRuns) {
+    ScratchDir tmp;
+    const fs::path model = tmp.dir / "gesture_model.tflite";
+    const fs::path ids   = tmp.dir / "gesture_ids.json";
+    writeFile(model, "not a real model");
+    writeFile(ids, "[\"a\",\"b\"]");
+    const std::string model_s = model.string(), ids_s = ids.string();
+    cg_session_model_files files{};
+    files.gesture_model = model_s.c_str();
+    files.gesture_ids   = ids_s.c_str();
+    ASSERT_TRUE(recordFeed(tmp.bundle(), motionFeed(120, 3, false), 64, nullptr, &files));
+
+    cg_session_reader_ref rd = openOrFail(tmp.bundle());
+    ASSERT_NE(rd, nullptr);
+    cg_session_replay_ref rp = replayOrFail(rd); // replayed with no models
+    ASSERT_NE(rp, nullptr);
+    EXPECT_EQ(cg_session_replay_model_mismatch(rp), CG_REPLAY_GESTURE_MODEL | CG_REPLAY_GESTURE_IDS);
+    EXPECT_EQ(cg_session_replay_telemetry_count(rp), cg_session_reader_telemetry_count(rd));
+    cg_session_replay_destroy(rp);
+    cg_session_reader_close(rd);
+}
+
+TEST(SessionReplay, SessionWithoutAConfigIsRefused) {
+    ScratchDir tmp;
+    cg_session_recorder_ref r = cg_session_recorder_create(tmp.bundle().c_str());
+    ASSERT_EQ(cg_session_recorder_start(r, nullptr, nullptr, nullptr), 1);
+    ASSERT_EQ(cg_session_recorder_stop(r), 1);
+    cg_session_recorder_destroy(r);
+
+    cg_session_reader_ref rd = openOrFail(tmp.bundle());
+    ASSERT_NE(rd, nullptr);
+    char err[256] = "";
+    EXPECT_EQ(cg_session_replay_run(rd, nullptr, err, sizeof(err)), nullptr);
+    EXPECT_NE(std::string(err).find("config"), std::string::npos) << err;
+    cg_session_reader_close(rd);
 }

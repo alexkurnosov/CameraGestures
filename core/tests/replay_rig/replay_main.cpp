@@ -17,6 +17,8 @@
 //              [--session-out <bundle.cgsession>]  # also record a session (see below)
 //              [--pair-tracks]     # with --session-out: two films at a time as hands 0 and 1
 //              <handfilm.json> [<handfilm.json> ...]
+//   replay_rig --replay <bundle.cgsession>
+//              [--model <tflite> --gesture-ids <json>] [--pose-model <tflite> --pose-manifest <json>]
 //
 // Output format (JSON Lines):
 //   {"film_path":"...", "gesture_id":"...", "gesture_name":"...",
@@ -39,7 +41,11 @@
 //   shift is exact in double precision, so every frame interval, and with it
 //   every decision, is unchanged. The flush tick after each film is at +1 s
 //   rather than +10 s, well past any T_commit / T_min_buffer deadline, so it
-//   stays before the next film. Non-absent shots go to track 0.
+//   stays before the next film. Non-absent shots go to track 0. After that
+//   tick the rig resets the gate and records the reset as a binding event
+//   {"event": "gate_reset", "reason": "film_end"} at the same time, so a
+//   replay of the session (cg_session_replay_run) ticks and resets where the
+//   rig did.
 //
 // --pair-tracks takes the films two at a time and plays both at once through
 //   the one recognizer, as hands 0 and 1 of a two-hand session: both are
@@ -48,6 +54,14 @@
 //   Absent frames from either film are recorded as absent frames — an
 //   approximation of the device, which reports absence only when no hand is
 //   in view.
+//
+// --replay replays a recorded session with the given models through
+//   cg_session_replay_run and writes to stdout, as JSON Lines, in order:
+//   every replayed event (events.jsonl format), every replayed row
+//   {"type": "row", ...}, and every divergence {"type": "divergence", ...}.
+//   A summary goes to stderr. Exit status: 0 = the replay matches, 6 = it
+//   diverges, 7 = the models differ from the recording (divergence is then
+//   expected), 2 = the replay could not run.
 //
 // Compare two runs with:
 //   diff <(replay_rig --model m.tflite --gesture-ids ids.json films/*.json) \
@@ -124,6 +138,7 @@ struct Args {
     std::string              telemetry_path;
     std::string              session_path;
     bool                     pair_tracks    = false;
+    std::string              replay_path;
     std::vector<std::string> film_paths;
 };
 
@@ -144,18 +159,8 @@ struct TelemetrySink {
     size_t                          events   = 0;
 };
 
-static void on_frame_telemetry(void* ctx, const cg_frame_telemetry* r) {
-    auto* sink = static_cast<TelemetrySink*>(ctx);
-    if (sink->recorder) {
-        cg_frame_telemetry row = *r;
-        row.track_index = sink->track; // the stamp the recorder applies
-        sink->rows.push_back(row);
-        cg_session_recorder_append_telemetry(sink->recorder, r);
-    }
-    if (!sink->out.is_open()) return;
+static json row_json(const cg_frame_telemetry* r) {
     json j;
-    j["film_path"]        = sink->film_path;
-    j["type"]             = "frame";
     j["t"]                = r->timestamp;
     j["handedness"]       = r->handedness;
     j["is_absent"]        = r->is_absent != 0;
@@ -173,6 +178,21 @@ static void on_frame_telemetry(void* ctx, const cg_frame_telemetry* r) {
     }
     j["commit_deadline"]     = r->commit_deadline;
     j["min_buffer_deadline"] = r->min_buffer_deadline;
+    return j;
+}
+
+static void on_frame_telemetry(void* ctx, const cg_frame_telemetry* r) {
+    auto* sink = static_cast<TelemetrySink*>(ctx);
+    if (sink->recorder) {
+        cg_frame_telemetry row = *r;
+        row.track_index = sink->track; // the stamp the recorder applies
+        sink->rows.push_back(row);
+        cg_session_recorder_append_telemetry(sink->recorder, r);
+    }
+    if (!sink->out.is_open()) return;
+    json j = row_json(r);
+    j["film_path"] = sink->film_path;
+    j["type"]      = "frame";
     sink->out << j.dump() << "\n";
 }
 
@@ -369,6 +389,82 @@ static bool verify_session(const std::string& path, const TelemetrySink& sink) {
     return problem.empty();
 }
 
+// ---------------------------------------------------------------------------
+// --replay
+// ---------------------------------------------------------------------------
+
+static json divergence_json(const cg_session_divergence& d) {
+    static const std::pair<int, const char*> names[] = {
+        {CG_DIVERGENCE_GATE, "gate"},             {CG_DIVERGENCE_BUFFER, "buffer"},
+        {CG_DIVERGENCE_RAW_ENERGY, "raw_energy"}, {CG_DIVERGENCE_HOLD, "hold"},
+        {CG_DIVERGENCE_DEADLINES, "deadlines"},   {CG_DIVERGENCE_EVENTS, "events"},
+    };
+    json fields = json::array();
+    for (const auto& [bit, name] : names) if (d.fields & bit) fields.push_back(name);
+    return {{"type", "divergence"}, {"first_row", d.first_row}, {"row_count", d.row_count},
+            {"start", d.start}, {"end", d.end}, {"track", d.track_index}, {"fields", fields}};
+}
+
+static int run_replay(const Args& a) {
+    char err[512] = "";
+    cg_session_reader_ref rd = cg_session_reader_open(a.replay_path.c_str(), err, sizeof(err));
+    if (!rd) {
+        std::cerr << "Cannot open session: " << err << "\n";
+        return 2;
+    }
+    auto opt = [](const std::string& s) { return s.empty() ? nullptr : s.c_str(); };
+    cg_session_model_files files{};
+    files.gesture_model = opt(a.model_path);
+    files.gesture_ids   = opt(a.gesture_ids_path);
+    files.pose_model    = opt(a.pose_model_path);
+    files.pose_manifest = opt(a.pose_manifest_path);
+    cg_session_replay_ref rp = cg_session_replay_run(rd, &files, err, sizeof(err));
+    if (!rp) {
+        std::cerr << "Replay failed: " << err << "\n";
+        cg_session_reader_close(rd);
+        return 2;
+    }
+
+    for (size_t i = 0; i < cg_session_replay_event_count(rp); ++i) {
+        std::cout << cg_session_replay_event_json(rp, i) << "\n";
+    }
+    std::vector<cg_frame_telemetry> rows(cg_session_replay_telemetry_count(rp));
+    rows.resize(cg_session_replay_read_telemetry(rp, 0, rows.size(), rows.data()));
+    for (const auto& r : rows) {
+        json j = row_json(&r);
+        j["type"] = "row";
+        std::cout << j.dump() << "\n";
+    }
+    const size_t n_div = cg_session_replay_divergence_count(rp);
+    size_t diverging_rows = 0;
+    for (size_t i = 0; i < n_div; ++i) {
+        cg_session_divergence d{};
+        cg_session_replay_get_divergence(rp, i, &d);
+        diverging_rows += d.row_count;
+        std::cout << divergence_json(d).dump() << "\n";
+    }
+
+    const int mismatch = cg_session_replay_model_mismatch(rp);
+    std::string differ;
+    static const std::pair<int, const char*> files_named[] = {
+        {CG_REPLAY_GESTURE_MODEL, "gesture_model"}, {CG_REPLAY_GESTURE_IDS, "gesture_ids"},
+        {CG_REPLAY_POSE_MODEL, "pose_model"},       {CG_REPLAY_POSE_MANIFEST, "pose_manifest"},
+    };
+    for (const auto& [bit, name] : files_named) {
+        if (mismatch & bit) differ += std::string(differ.empty() ? "" : ", ") + name;
+    }
+    std::cerr << "Replay " << a.replay_path << ": " << rows.size() << " rows, "
+              << cg_session_replay_event_count(rp) << " events, " << n_div << " divergences over "
+              << diverging_rows << " rows";
+    if (!differ.empty()) std::cerr << "; models differ from the recording: " << differ;
+    std::cerr << "\n";
+
+    cg_session_replay_destroy(rp);
+    cg_session_reader_close(rd);
+    if (mismatch) return 7;
+    return n_div == 0 ? 0 : 6;
+}
+
 static Args parse_args(int argc, char** argv) {
     Args a;
     for (int i = 1; i < argc; ++i) {
@@ -383,6 +479,7 @@ static Args parse_args(int argc, char** argv) {
         else if (arg == "--telemetry" && i+1 < argc) { a.telemetry_path = argv[++i]; }
         else if (arg == "--session-out" && i+1 < argc) { a.session_path = argv[++i]; }
         else if (arg == "--pair-tracks")  { a.pair_tracks = true; }
+        else if (arg == "--replay" && i+1 < argc) { a.replay_path = argv[++i]; }
         else if (arg[0] != '-')           { a.film_paths.push_back(arg); }
         else {
             std::cerr << "Unknown argument: " << arg << "\n";
@@ -393,6 +490,7 @@ static Args parse_args(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     Args args = parse_args(argc, argv);
+    if (!args.replay_path.empty()) return run_replay(args);
 
     // Exactly one class-list source.
     if (args.model_path.empty() || args.film_paths.empty()
@@ -401,7 +499,9 @@ int main(int argc, char** argv) {
             "Usage: replay_rig --model <tflite> (--gesture-ids <json> | --registry <json>)\n"
             "                  [--pose-model <tflite>] [--pose-manifest <json>]\n"
             "                  [--holds] [--bypass-phase2] [--telemetry <path>]\n"
-            "                  <film.json>...\n";
+            "                  <film.json>...\n"
+            "       replay_rig --replay <bundle.cgsession> [--model <tflite> --gesture-ids <json>]\n"
+            "                  [--pose-model <tflite> --pose-manifest <json>]\n";
         return 1;
     }
 
@@ -581,7 +681,15 @@ int main(int argc, char** argv) {
         }
         // Final tick after the film to flush pending commits: far future
         // normally, +1 s on a session timeline (see --session-out).
-        cg_recognizer_tick_timers(rec, last_ts + (session ? 1.0 : 10.0));
+        const double flush_ts = last_ts + (session ? 1.0 : 10.0);
+        cg_recognizer_tick_timers(rec, flush_ts);
+        if (sink.recorder) {
+            // Recorded, so a replay resets where the rig did (see --session-out).
+            cg_session_recorder_append_binding_event(sink.recorder, flush_ts, "gate_reset",
+                                                     "{\"reason\":\"film_end\"}");
+            ++sink.events;
+            cg_recognizer_reset_gate(rec);
+        }
         next_start = last_ts + 1.5;
 
         // Emit one JSON line per result (or one empty-result line if none).

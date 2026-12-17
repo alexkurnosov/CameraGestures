@@ -22,5 +22,9 @@ The same snapshot and library build give the same bundles, apart from
 `created_at` / `stopped_at`. After a library change the telemetry may differ;
 commit the regenerated bundles with that change.
 
+After each film (or pair) the rig resets the gate and records it as a binding
+event `gate_reset` with reason `film_end`, so `replay_rig --replay` with the
+snapshot's models reproduces both bundles with no divergence.
+
 In the two-hand bundle, absent frames from either film are recorded as absent
 frames, which a real device would not do while the other hand is in view.

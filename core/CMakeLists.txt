@@ -59,6 +59,7 @@ if(CG_SESSION_CAPTURE)
         src/session/SessionManifest.cpp
         src/session/SessionRecorder.cpp
         src/session/SessionReader.cpp
+        src/session/SessionReplay.cpp
     )
 endif()
 

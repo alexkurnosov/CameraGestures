@@ -979,7 +979,7 @@ private func freeBytes(at url: URL) -> Int64? {
 }
 
 /// C strings that live as long as this object, for filling C structs.
-private final class CStrings {
+final class CStrings {
     private var pointers: [UnsafeMutablePointer<CChar>] = []
 
     func make(_ string: String?) -> UnsafePointer<CChar>? {

@@ -2,6 +2,11 @@
 // and commit, each with its own toggle. The row of toggles also holds the
 // video's, which the player panel uses.
 //
+// Above them, the replay: the session run again through the library with the
+// installed models. Once it has run, the charts show the recorded or the
+// replayed decisions, and red marks show where the two differ. A strip over
+// the whole session shows every divergence, because the charts show 8 s.
+//
 // All four charts show the same fixed window centred on the playhead, and
 // dragging on them moves the playhead. In a 10-minute session the slider moves
 // about 1.5 s per point, which is too coarse to land on a gate transition.
@@ -47,6 +52,7 @@ struct SessionLayersView: View {
 
     var body: some View {
         VStack(spacing: 6) {
+            replayBar
             HStack(spacing: 6) {
                 ForEach(SessionLayerKind.allCases) { kind in
                     toggle(kind.rawValue, on: visible.contains(kind)) {
@@ -59,7 +65,7 @@ struct SessionLayersView: View {
                 }
                 .disabled(player.video == nil)
             }
-            if let layers = player.layers {
+            if let layers = player.shownLayers {
                 GeometryReader { proxy in
                     VStack(spacing: 3) {
                         ForEach(SessionLayerKind.allCases.filter(visible.contains)) { kind in
@@ -139,6 +145,7 @@ struct SessionLayersView: View {
                 case .phase3: drawPhase3(layers, scale, size, &context)
                 case .commit: drawCommit(layers, scale, size, &context)
                 }
+                drawDivergences(scale, size, &context)
                 if !isUnavailable(kind, layers) {
                     let x = scale.x(time)
                     context.fill(Path(CGRect(x: x - 0.5, y: 0, width: 1, height: size.height)),
@@ -359,6 +366,121 @@ struct SessionLayersView: View {
         }
     }
 
+    // MARK: - Replay
+
+    private var replayResult: SessionPlayer.ReplayResult? {
+        if case .done(let result) = player.replay { return result }
+        return nil
+    }
+
+    @ViewBuilder private var replayBar: some View {
+        switch player.replay {
+        case .notRun:
+            Button("Replay with the installed models") { player.runReplay() }
+                .font(.caption.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case .running:
+            HStack(spacing: 6) {
+                ProgressView()
+                Text("Replaying").font(.caption).foregroundColor(.secondary)
+                Spacer()
+            }
+        case .failed(let message):
+            HStack(spacing: 6) {
+                Text("Replay failed: \(message)")
+                    .font(.caption)
+                    .foregroundColor(LayerColor.critical)
+                Spacer()
+                Button("Retry") { player.runReplay() }.font(.caption.weight(.semibold))
+            }
+        case .done(let result):
+            VStack(alignment: .leading, spacing: 4) {
+                LayerSourcePicker { player.showsReplayed = $0 }
+                    .equatable()
+                Text(replaySummary(result))
+                    .font(.caption)
+                if !result.differingModelFiles.isEmpty {
+                    Text("Models differ from the recording: "
+                         + result.differingModelFiles.joined(separator: ", ")
+                         + ". Divergence is expected.")
+                        .font(.caption)
+                        .foregroundColor(LayerColor.critical)
+                }
+                divergenceStrip(result)
+                    .frame(height: 12)
+                Text(divergenceReadout(result))
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+        }
+    }
+
+    private func replaySummary(_ result: SessionPlayer.ReplayResult) -> String {
+        if result.divergences.isEmpty {
+            return "The replay matches the recording (\(result.rowCount) rows)."
+        }
+        let rows = result.divergences.reduce(0) { $0 + $1.rowCount }
+        let count = result.divergences.count
+        return "\(count) divergence\(count == 1 ? "" : "s") over \(rows) of \(result.rowCount) rows."
+            + (player.showsReplayed ? " Replayed: library only, no cooldowns." : "")
+    }
+
+    /// The divergence at the playhead, if any.
+    private func divergenceReadout(_ result: SessionPlayer.ReplayResult) -> String {
+        let time = player.time
+        guard let index = SessionLayers.lastIndex(in: result.divergences, atOrBefore: time + 0.05,
+                                                  by: { $0.start }),
+              time <= result.divergences[index].end + 0.05 else { return "No divergence at the playhead" }
+        let d = result.divergences[index]
+        return "Diverges here: \(fieldNames(d.fields)), \(d.rowCount) row\(d.rowCount == 1 ? "" : "s")"
+    }
+
+    private func fieldNames(_ fields: SessionDivergence.Fields) -> String {
+        let names: [(SessionDivergence.Fields, String)] = [
+            (.gate, "gate"), (.buffer, "buffer"), (.rawEnergy, "raw energy"),
+            (.hold, "hold"), (.deadlines, "deadlines"), (.events, "events"),
+        ]
+        return names.filter { fields.contains($0.0) }.map { $0.1 }.joined(separator: ", ")
+    }
+
+    /// Every divergence over the whole session, with the playhead. Dragging on
+    /// it moves the playhead.
+    private func divergenceStrip(_ result: SessionPlayer.ReplayResult) -> some View {
+        GeometryReader { proxy in
+            Canvas { context, size in
+                guard player.duration > 0 else { return }
+                let x = { (t: TimeInterval) in size.width * CGFloat(t / player.duration) }
+                for d in result.divergences {
+                    let rect = CGRect(x: x(d.start), y: 0, width: max(x(d.end) - x(d.start), 2),
+                                      height: size.height)
+                    context.fill(Path(rect), with: .color(LayerColor.critical))
+                }
+                context.fill(Path(CGRect(x: x(player.time) - 0.5, y: 0, width: 1, height: size.height)),
+                             with: .color(.primary))
+            }
+            .background(Color.gray.opacity(0.15))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                player.seek(to: Double(drag.location.x / max(proxy.size.width, 1)) * player.duration)
+            })
+        }
+    }
+
+    /// Red marks where the replay differs: a bar along the top over the rows
+    /// that differ, and a line at the first of them.
+    private func drawDivergences(_ scale: LayerScale, _ size: CGSize, _ context: inout GraphicsContext) {
+        guard let result = replayResult else { return }
+        for d in result.divergences where scale.isVisible(d.start, d.end) {
+            let x = scale.x(d.start)
+            context.fill(Path(CGRect(x: x, y: 0, width: max(scale.x(d.end) - x, 2), height: 3)),
+                         with: .color(LayerColor.critical))
+            context.fill(Path(CGRect(x: x - 0.5, y: 0, width: 1, height: size.height)),
+                         with: .color(LayerColor.critical.opacity(0.6)))
+        }
+    }
+
     // MARK: - Drawing helpers
 
     private func fill(_ start: TimeInterval, _ end: TimeInterval, y: CGFloat, height: CGFloat, _ color: Color,
@@ -430,6 +552,25 @@ struct SessionLayersView: View {
         context.stroke(hatch, with: .color(.gray.opacity(0.35)), lineWidth: 1)
         context.draw(Text("Unavailable: \(reason)").font(.system(size: 11, weight: .semibold)),
                      at: CGPoint(x: size.width / 2, y: size.height / 2))
+    }
+}
+
+/// Recorded or replayed decisions in the charts. A view of its own that never
+/// redraws: a segmented picker redrawn with the playhead drops taps.
+private struct LayerSourcePicker: View, Equatable {
+    let onSelect: (Bool) -> Void
+
+    @State private var replayed = false
+
+    static func == (lhs: LayerSourcePicker, rhs: LayerSourcePicker) -> Bool { true }
+
+    var body: some View {
+        Picker("Decisions", selection: $replayed) {
+            Text("Recorded").tag(false)
+            Text("Replayed").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .onChange(of: replayed) { onSelect($0) }
     }
 }
 

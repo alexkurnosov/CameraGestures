@@ -19,6 +19,7 @@ extension UTType {
 
 struct SessionsView: View {
     @EnvironmentObject var gestureRecognizer: GestureRecognizerWrapper
+    @EnvironmentObject var appSettings: AppSettings
 
     @State private var sessions: [StoredSession] = []
     /// Bytes on disk per bundle, measured when the list is loaded.
@@ -146,7 +147,7 @@ struct SessionsView: View {
 
     private func open(_ session: StoredSession) {
         do {
-            player = try SessionPlayer(url: session.url)
+            player = try SessionPlayer(url: session.url, modelFiles: appSettings.sessionModelFiles())
         } catch {
             errorMessage = "Could not open the session: \(error)"
         }

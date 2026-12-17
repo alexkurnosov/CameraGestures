@@ -66,7 +66,7 @@ public struct SessionEvent {
 
 public final class SessionReader {
 
-    private let ref: cg_session_reader_ref
+    let ref: cg_session_reader_ref
     private let url: URL
 
     /// The track of frames with no hand; not listed in `handTracks`.
@@ -174,28 +174,39 @@ public final class SessionReader {
     public func telemetry(from first: Int, count: Int) -> [SessionTelemetryRow] {
         var buffer = [cg_frame_telemetry](repeating: cg_frame_telemetry(), count: count)
         let read = cg_session_reader_read_telemetry(ref, first, count, &buffer)
-        return buffer.prefix(read).map { r in
-            SessionTelemetryRow(timestamp: r.timestamp,
-                                rawEnergy: r.raw_energy_valid != 0 ? r.raw_energy : nil,
-                                smoothedEnergy: r.smoothed_energy_valid != 0 ? r.smoothed_energy : nil,
-                                gateOpen: r.gate_open != 0,
-                                bufferCount: Int(r.buffer_count),
-                                commitDeadline: r.commit_deadline != 0 ? r.commit_deadline : nil,
-                                minBufferDeadline: r.min_buffer_deadline != 0 ? r.min_buffer_deadline : nil)
-        }
+        return buffer.prefix(read).map(SessionTelemetryRow.init)
     }
 
     /// Every event of the session, in recorded order.
     public func events() -> [SessionEvent] {
         (0..<cg_session_reader_event_count(ref)).compactMap { i in
-            guard let line = cg_session_reader_event_json(ref, i),
-                  let object = try? JSONSerialization.jsonObject(with: Data(String(cString: line).utf8)),
-                  let fields = object as? [String: Any],
-                  let time = fields["t"] as? Double,
-                  let name = fields["event"] as? String else { return nil }
-            return SessionEvent(timestamp: time, name: name,
-                                reason: fields["reason"] as? String ?? "", fields: fields)
+            cg_session_reader_event_json(ref, i).flatMap(SessionEvent.init(line:))
         }
+    }
+}
+
+// Shared with SessionReplay, whose rows and events have the same form.
+
+extension SessionTelemetryRow {
+    init(_ r: cg_frame_telemetry) {
+        self.init(timestamp: r.timestamp,
+                  rawEnergy: r.raw_energy_valid != 0 ? r.raw_energy : nil,
+                  smoothedEnergy: r.smoothed_energy_valid != 0 ? r.smoothed_energy : nil,
+                  gateOpen: r.gate_open != 0,
+                  bufferCount: Int(r.buffer_count),
+                  commitDeadline: r.commit_deadline != 0 ? r.commit_deadline : nil,
+                  minBufferDeadline: r.min_buffer_deadline != 0 ? r.min_buffer_deadline : nil)
+    }
+}
+
+extension SessionEvent {
+    /// One events.jsonl line; nil when it is not an event object.
+    init?(line: UnsafePointer<CChar>) {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(String(cString: line).utf8)),
+              let fields = object as? [String: Any],
+              let time = fields["t"] as? Double,
+              let name = fields["event"] as? String else { return nil }
+        self.init(timestamp: time, name: name, reason: fields["reason"] as? String ?? "", fields: fields)
     }
 }
 

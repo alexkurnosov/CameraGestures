@@ -25,14 +25,14 @@
     "retain_landmarks_for_review": false
   },
   "counts": {
-    "events": 120,
+    "events": 140,
     "shots": {
       "-1": 167,
       "0": 438
     },
     "telemetry": 605
   },
-  "created_at": 1793646994.110255,
+  "created_at": 1794422093.490931,
   "files": {
     "events": "events.jsonl",
     "labels": "labels.jsonl",
@@ -85,7 +85,7 @@
     "video": null
   },
   "status": "complete",
-  "stopped_at": 1793646994.138105,
+  "stopped_at": 1794422093.517694,
   "time_range": [
     1776580812.971,
     1776580872.045

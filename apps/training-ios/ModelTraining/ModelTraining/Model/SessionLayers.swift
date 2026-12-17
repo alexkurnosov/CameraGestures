@@ -88,8 +88,8 @@ struct SessionLayers: Sendable {
     let cooldowns: [Cooldown]
     let suppressed: [Suppressed]
 
-    /// `start` is the player's time zero, on the shot clock. Nil when the reader
-    /// cannot open the bundle.
+    /// The recorded decisions. `start` is the player's time zero, on the shot
+    /// clock. Nil when the reader cannot open the bundle.
     init?(url: URL, start: TimeInterval) {
         guard let reader = try? SessionReader(url: url) else { return nil }
 
@@ -100,11 +100,18 @@ struct SessionLayers: Sendable {
             if batch.isEmpty { break }
             sourceRows += batch
         }
+        self.init(rows: sourceRows, events: reader.events(), config: reader.config,
+                  hasPoseModel: reader.hasPoseModel, start: start)
+    }
+
+    /// Recorded or replayed decisions. A replay has no binding events, so its
+    /// layers have no cooldowns and no suppressed gestures.
+    init(rows sourceRows: [SessionTelemetryRow], events: [SessionEvent],
+         config: SessionRecognizerConfig?, hasPoseModel: Bool, start: TimeInterval) {
         rows = sourceRows.map {
             Row(time: $0.timestamp - start, rawEnergy: $0.rawEnergy, smoothedEnergy: $0.smoothedEnergy,
                 gateOpen: $0.gateOpen, bufferCount: $0.bufferCount)
         }
-        let config = reader.config
         self.config = config
 
         gateSpans = Self.gateSpans(rows)
@@ -123,7 +130,7 @@ struct SessionLayers: Sendable {
         // The manifest only supplies the reason.
         if rows.contains(where: { $0.smoothedEnergy != nil }) {
             holdUnavailable = nil
-        } else if !reader.hasPoseModel {
+        } else if !hasPoseModel {
             holdUnavailable = "no pose model in this session"
         } else if config?.holdsEnabled == false {
             holdUnavailable = "holds mode was off"
@@ -133,7 +140,6 @@ struct SessionLayers: Sendable {
             holdUnavailable = "no smoothed energy recorded"
         }
 
-        let events = reader.events()
         func relative(_ event: SessionEvent) -> TimeInterval { event.timestamp - start }
         func number(_ event: SessionEvent, _ key: String) -> Double { event.fields[key] as? Double ?? 0 }
         func text(_ event: SessionEvent, _ key: String) -> String { event.fields[key] as? String ?? "" }
