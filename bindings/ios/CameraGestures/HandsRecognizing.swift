@@ -21,6 +21,8 @@ public enum HandsRecognizingError: Error {
     case invalidConfiguration
     case initializationFailed
     case processingError
+    /// The camera's current format cannot run at this many frames per second.
+    case unsupportedFrameRate(Int)
 
     public var localizedDescription: String {
         switch self {
@@ -29,13 +31,21 @@ public enum HandsRecognizingError: Error {
         case .invalidConfiguration:          return "Invalid configuration"
         case .initializationFailed:          return "Initialization failed"
         case .processingError:               return "Processing error"
+        case .unsupportedFrameRate(let fps): return "The camera does not support \(fps) fps. Choose another Target FPS."
         }
     }
 }
 
+// Without this, a caller that holds a plain `Error` gets the system's generic text.
+extension HandsRecognizingError: LocalizedError {
+    public var errorDescription: String? { localizedDescription }
+}
+
 public struct HandsRecognizingConfig {
     public let cameraIndex:              Int
-    public let targetFPS:                Int
+    /// Locks the camera to this rate. Nil lets the camera choose, which lowers
+    /// the rate in low light.
+    public var targetFPS:                Int?
     public let detectBothHands:          Bool
     public let minDetectionConfidence:   Float
     public let minTrackingConfidence:    Float
@@ -43,7 +53,7 @@ public struct HandsRecognizingConfig {
 
     public init(
         cameraIndex:            Int          = 0,
-        targetFPS:              Int          = 30,
+        targetFPS:              Int?         = nil,
         detectBothHands:        Bool         = true,
         minDetectionConfidence: Float        = 0.5,
         minTrackingConfidence:  Float        = 0.5,
@@ -101,6 +111,47 @@ public struct CameraExposure: Equatable {
 public typealias HandShotCallback  = (HandShot) -> Void
 public typealias HandFilmCallback  = (HandFilm) -> Void
 
+// MARK: - ShotClock
+
+/// The clock of shots, timers and session events: the camera's steady clock,
+/// shifted by one calendar reading so that its values still look like dates.
+/// The system corrects the calendar clock while the app runs, and a shot
+/// stamped from it would make a movement look faster or slower than it was.
+private final class ShotClock {
+    private let lock = NSLock()
+    private var running: (source: CMClock, offset: Double)?
+
+    /// Keeps the current offset if the clock is already running, so a camera
+    /// restart inside one run does not move the time.
+    func start(source: CMClock) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard running == nil else { return }
+        running = (source, Date().timeIntervalSince1970 - CMClockGetTime(source).seconds)
+    }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        running = nil
+    }
+
+    /// The calendar time while stopped, which is what `start` continues from.
+    func now() -> TimeInterval {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let running else { return Date().timeIntervalSince1970 }
+        return CMClockGetTime(running.source).seconds + running.offset
+    }
+
+    /// Nil while stopped.
+    func time(atPTS pts: Double) -> TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        return running.map { pts + $0.offset }
+    }
+}
+
 // MARK: - HandsRecognizing
 
 public class HandsRecognizing: NSObject {
@@ -123,15 +174,17 @@ public class HandsRecognizing: NSObject {
     /// PTS of the frame it came from. Called just before `handshotCallback`.
     var sessionShotCallback: ((HandShot, Int32, Double?) -> Void)?
 
-    // MediaPipe reports a result by the timestamp the frame was submitted with,
-    // so the frame's PTS is kept under that timestamp until the result arrives.
-    // Written on the camera queue, read on MediaPipe's.
-    private let ptsLock = NSLock()
-    private var ptsByTimestampMs: [Int: Double] = [:]
-
     // Non-nil while a session records video. Set and read on the camera queue.
     private var sessionVideoWriter: SessionVideoWriter?
     #endif
+
+    private let shotClock = ShotClock()
+
+    // MediaPipe reports a result by the whole millisecond the frame was
+    // submitted with, so the frame's exact times are kept under it until the
+    // result arrives. Written on the camera queue, read on MediaPipe's.
+    private let frameTimesLock = NSLock()
+    private var frameTimesByMs: [Int: (timestamp: TimeInterval, pts: Double)] = [:]
 
     // MediaPipe
     private var landmarker: HandLandmarker?
@@ -161,9 +214,6 @@ public class HandsRecognizing: NSObject {
     public func initialize(config: HandsRecognizingConfig) throws {
         self.config = config
 
-        guard config.targetFPS > 0 && config.targetFPS <= 120 else {
-            throw HandsRecognizingError.invalidConfiguration
-        }
         guard config.minDetectionConfidence >= 0.0 && config.minDetectionConfidence <= 1.0 else {
             throw HandsRecognizingError.invalidConfiguration
         }
@@ -195,19 +245,39 @@ public class HandsRecognizing: NSObject {
         default:                  throw HandsRecognizingError.cameraNotAvailable
         }
 
+        try applyTargetFPS()
         cg_hands_recognizer_reset(recognizerRef)
         frameRateMonitor.reset()
         try startCameraCapture()
     }
 
     public func stop() {
+        stopKeepingClock()
+        stopClock()
+    }
+
+    /// Stops the camera inside a run. The next `start()` continues the same
+    /// clock, so one run has one difference between shot time and PTS.
+    func stopKeepingClock() {
         isRunning = false
         stopCameraCapture()
         cg_hands_recognizer_reset(recognizerRef)
     }
 
+    func stopClock() { shotClock.stop() }
+
+    /// The current time on the clock of `HandShot.timestamp`.
+    func now() -> TimeInterval { shotClock.now() }
+
     public var isTracking: Bool { isRunning }
     public func getConfig() -> HandsRecognizingConfig { config }
+
+    /// See `HandsRecognizingConfig.targetFPS`. A change takes effect the next
+    /// time the camera starts.
+    public var targetFPS: Int? {
+        get { config.targetFPS }
+        set { config.targetFPS = newValue }
+    }
 
     // MARK: Frame-cadence instrumentation
 
@@ -287,8 +357,30 @@ public class HandsRecognizing: NSObject {
         captureSession.commitConfiguration()
     }
 
+    /// Sets the camera's frame durations from `targetFPS`. `start()` calls it,
+    /// and so does a session recorder, which describes the camera before it starts.
+    func applyTargetFPS() throws {
+        guard let device = (captureSession?.inputs.first as? AVCaptureDeviceInput)?.device else {
+            throw HandsRecognizingError.initializationFailed
+        }
+        if let fps = config.targetFPS {
+            let supported = device.activeFormat.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= Double(fps) && Double(fps) <= $0.maxFrameRate
+            }
+            guard supported else { throw HandsRecognizingError.unsupportedFrameRate(fps) }
+        }
+        // An invalid time restores the format's default.
+        let duration = config.targetFPS.map { CMTime(value: 1, timescale: CMTimeScale($0)) } ?? .invalid
+        try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
+        device.activeVideoMinFrameDuration = duration
+        device.activeVideoMaxFrameDuration = duration
+    }
+
     private func startCameraCapture() throws {
         guard let captureSession else { throw HandsRecognizingError.initializationFailed }
+        // A session without audio runs on the host clock, also before it names its clock.
+        shotClock.start(source: captureSession.synchronizationClock ?? CMClockGetHostTimeClock())
         isRunning = true
         DispatchQueue.global(qos: .userInitiated).async { captureSession.startRunning() }
     }
@@ -299,7 +391,7 @@ public class HandsRecognizing: NSObject {
 
     // MARK: Private — MediaPipe result conversion
 
-    private func convertMediaPipeResults(_ result: HandLandmarkerResult, timestamp: TimeInterval, framePTS: Double?) {
+    private func convertMediaPipeResults(_ result: HandLandmarkerResult, timestamp: TimeInterval, framePTS: Double) {
         if result.landmarks.isEmpty {
             pushAbsentIfActive(timestamp: timestamp, pts: framePTS)
             return
@@ -331,7 +423,7 @@ public class HandsRecognizing: NSObject {
         }
     }
 
-    private func pushAbsentIfActive(timestamp: TimeInterval, pts: Double?) {
+    private func pushAbsentIfActive(timestamp: TimeInterval, pts: Double) {
         let absent = HandShot.absent(timestamp: timestamp)
         // cg_hands_recognizer silently drops absent shots with no prior real frame
         let cShot = absent.toCStruct()
@@ -340,36 +432,36 @@ public class HandsRecognizing: NSObject {
         deliver(absent, handIndex: -1, pts: pts)
     }
 
-    private func pushHandshot(_ shot: HandShot, handIndex: Int32, pts: Double?) {
+    private func pushHandshot(_ shot: HandShot, handIndex: Int32, pts: Double) {
         var cShot = shot.toCStruct()
         cg_hands_recognizer_push_handshot(recognizerRef, &cShot)
         frameRateMonitor.noteShot(timestamp: shot.timestamp, isAbsent: false)
         deliver(shot, handIndex: handIndex, pts: pts)
     }
 
-    private func deliver(_ shot: HandShot, handIndex: Int32, pts: Double?) {
+    private func deliver(_ shot: HandShot, handIndex: Int32, pts: Double) {
         #if CG_SESSION_CAPTURE
         sessionShotCallback?(shot, handIndex, pts)
         #endif
         handshotCallback?(shot)
     }
 
-    #if CG_SESSION_CAPTURE
-    private func notePTS(_ pts: Double, timestampMs: Int) {
-        ptsLock.lock()
-        ptsByTimestampMs[timestampMs] = pts
-        ptsLock.unlock()
+    private func noteFrameTimes(timestamp: TimeInterval, pts: Double, ms: Int) {
+        frameTimesLock.lock()
+        frameTimesByMs[ms] = (timestamp, pts)
+        frameTimesLock.unlock()
     }
 
-    private func takePTS(timestampMs: Int) -> Double? {
-        ptsLock.lock()
-        defer { ptsLock.unlock() }
-        let pts = ptsByTimestampMs[timestampMs]
+    private func takeFrameTimes(ms: Int) -> (timestamp: TimeInterval, pts: Double)? {
+        frameTimesLock.lock()
+        defer { frameTimesLock.unlock() }
+        let times = frameTimesByMs[ms]
         // Frames MediaPipe dropped never get a result; their entries go here.
-        ptsByTimestampMs = ptsByTimestampMs.filter { $0.key > timestampMs }
-        return pts
+        frameTimesByMs = frameTimesByMs.filter { $0.key > ms }
+        return times
     }
 
+    #if CG_SESSION_CAPTURE
     /// The camera as configured, for a session manifest.
     func sessionCameraInfo() -> (preset: String?, width: Int32, height: Int32, fps: Double, position: Int32) {
         let device = (captureSession?.inputs.first as? AVCaptureDeviceInput)?.device
@@ -442,7 +534,7 @@ public class HandsRecognizing: NSObject {
             writer = sessionVideoWriter
             sessionVideoWriter = nil
         }
-        return writer?.finish() ?? []
+        return writer?.finish(at: now()) ?? []
     }
     #endif
 }
@@ -490,12 +582,8 @@ extension HandsRecognizing: HandLandmarkerLiveStreamDelegate {
         }
         if let result {
             frameRateMonitor.noteLandmarkerResult()
-            let ts = TimeInterval(timestampInMilliseconds) / 1000.0
-            var pts: Double?
-            #if CG_SESSION_CAPTURE
-            pts = takePTS(timestampMs: timestampInMilliseconds)
-            #endif
-            convertMediaPipeResults(result, timestamp: ts, framePTS: pts)
+            guard let times = takeFrameTimes(ms: timestampInMilliseconds) else { return }
+            convertMediaPipeResults(result, timestamp: times.timestamp, framePTS: times.pts)
         }
     }
 }
@@ -511,16 +599,17 @@ extension HandsRecognizing: AVCaptureVideoDataOutputSampleBufferDelegate {
         guard isRunning,
               let landmarker,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard let timestamp = shotClock.time(atPTS: pts.seconds) else { return }
         frameRateMonitor.noteCameraFrame()
         do {
-            let mpImage   = try MPImage(pixelBuffer: pixelBuffer)
-            let timestamp = Int(Date().timeIntervalSince1970 * 1000)
+            let mpImage = try MPImage(pixelBuffer: pixelBuffer)
+            let ms      = Int((timestamp * 1000).rounded())
+            noteFrameTimes(timestamp: timestamp, pts: pts.seconds, ms: ms)
             #if CG_SESSION_CAPTURE
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            notePTS(pts.seconds, timestampMs: timestamp)
-            sessionVideoWriter?.append(pixelBuffer, pts: pts, timestamp: Double(timestamp) / 1000.0)
+            sessionVideoWriter?.append(pixelBuffer, pts: pts, timestamp: timestamp)
             #endif
-            try landmarker.detectAsync(image: mpImage, timestampInMilliseconds: timestamp)
+            try landmarker.detectAsync(image: mpImage, timestampInMilliseconds: ms)
         } catch {
             print("Frame processing error: \(error)")
         }

@@ -37,6 +37,8 @@ class GestureRecognizerWrapper: ObservableObject {
     let sessionCaptureStopped = PassthroughSubject<SessionCaptureStopReason, Never>()
     #endif
 
+    private var targetFPSSubscription: AnyCancellable?
+
     init(recognizer: HandGestureRecognizing) {
         self.recognizer = recognizer
     }
@@ -94,6 +96,7 @@ class GestureRecognizerWrapper: ObservableObject {
             retainLandmarksForReview: true
         )
         try await recognizer.initialize(config: config)
+        targetFPSSubscription = appSettings.$targetFPS.sink { [recognizer] in recognizer.targetFPS = $0 }
 
         // Load previously downloaded gesture model + gesture IDs sidecar.
         let tfliteURL = appSettings.defaultTFLiteModelURL()

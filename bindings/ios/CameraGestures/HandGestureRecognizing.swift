@@ -387,7 +387,7 @@ public class HandGestureRecognizing {
             currentStatus = .initializing
             try handsRecognizer.start()
             isRunning = true
-            startTime = Date().timeIntervalSince1970
+            startTime = handsRecognizer.now()
             resetStats()
             startTimerTick()
             currentStatus = .running
@@ -400,7 +400,7 @@ public class HandGestureRecognizing {
     public func stop() {
         guard isRunning else { return }
         currentStatus = .stopping
-        handsRecognizer.stop()
+        handsRecognizer.stopKeepingClock()
         stopTimerTick()
         isRunning = false
         currentStatus = .idle
@@ -408,11 +408,13 @@ public class HandGestureRecognizing {
         // A session spans one prediction run.
         stopSessionCapture()
         #endif
+        // Last, because the events above are still on the run's clock.
+        handsRecognizer.stopClock()
     }
 
     public func pause() {
         guard isRunning else { return }
-        handsRecognizer.stop()
+        handsRecognizer.stopKeepingClock()
         stopTimerTick()
         currentStatus = .paused
     }
@@ -426,7 +428,7 @@ public class HandGestureRecognizing {
 
     public func pauseForCorrection() {
         guard isRunning else { return }
-        handsRecognizer.stop()
+        handsRecognizer.stopKeepingClock()
         stopTimerTick()
         currentStatus = .pausedForCorrection
     }
@@ -451,7 +453,7 @@ public class HandGestureRecognizing {
     public var  isActive: Bool  { isRunning && currentStatus.isActive }
 
     public func getStatistics() -> GestureRecognizingStats {
-        let uptime  = isRunning ? Date().timeIntervalSince1970 - startTime : 0
+        let uptime  = isRunning ? handsRecognizer.now() - startTime : 0
         let avgLat  = processingTimes.isEmpty  ? 0 : processingTimes.reduce(0,+) / Double(processingTimes.count)
         let avgConf = confidenceScores.isEmpty ? 0 : confidenceScores.reduce(0,+) / Float(confidenceScores.count)
         var byType: [String: Int] = [:]
@@ -478,6 +480,12 @@ public class HandGestureRecognizing {
 
     /// The camera's exposure right now; see `HandsRecognizing.getCameraExposure()`.
     public func getCameraExposure() -> CameraExposure? { handsRecognizer.getCameraExposure() }
+
+    /// See `HandsRecognizing.targetFPS`. `initialize` sets it from the config.
+    public var targetFPS: Int? {
+        get { handsRecognizer.targetFPS }
+        set { handsRecognizer.targetFPS = newValue }
+    }
 
     public func getRecentGestures(limit: Int = 10) -> [DetectedGesture] {
         Array(detectedGestures.suffix(limit))
@@ -683,16 +691,17 @@ public class HandGestureRecognizing {
                                         film: cg_handfilm_ref?,
                                         candidateSetSize: Int) {
         // Called on pipelineQueue from the C++ callback.
-        let t0 = Date().timeIntervalSince1970
+        let t0 = handsRecognizer.now()
         let pred = GesturePrediction(fromCStruct: predPtr.pointee)
         let handfilm = handfilmFromRef(film)
         let handedness = handfilm.frames.first?.leftOrRight ?? .unknown
+        let now = handsRecognizer.now()
         let detected = DetectedGesture(
             prediction:         pred,
             handfilm:           handfilm,
             handedness:         handedness,
-            detectionTimestamp: Date().timeIntervalSince1970,
-            processingLatency:  Date().timeIntervalSince1970 - t0,
+            detectionTimestamp: now,
+            processingLatency:  now - t0,
             candidateSetSize:   candidateSetSize >= 0 ? candidateSetSize : nil)
 
         let cooldownSec = (config.motionGateConfig?.cooldownMs ?? 1000) / 1000.0
@@ -705,7 +714,7 @@ public class HandGestureRecognizing {
 
     @MainActor
     private func emitOrQueueGated(_ gesture: DetectedGesture, cooldown duration: TimeInterval) {
-        let now = Date().timeIntervalSince1970
+        let now = handsRecognizer.now()
         switch cooldown.submit(gesture, now: now, cooldown: duration) {
         case .emit:
             processDetectedGesture(gesture)
@@ -742,7 +751,7 @@ public class HandGestureRecognizing {
     private func cooldownExpired(generation: Int) {
         guard generation == cooldownGen else { return }
         recordSessionEvent("cooldown_expired")
-        guard let g = cooldown.expire(now: Date().timeIntervalSince1970) else { return }
+        guard let g = cooldown.expire(now: handsRecognizer.now()) else { return }
         processDetectedGesture(g)
         scheduleCooldownExpiry(after: cooldown.duration, gesture: g)
     }
@@ -763,8 +772,7 @@ public class HandGestureRecognizing {
         src.schedule(deadline: .now(), repeating: .milliseconds(10))
         src.setEventHandler { [weak self] in
             guard let self, let ref = self.recognizerRef else { return }
-            let now = Date().timeIntervalSince1970
-            _ = cg_recognizer_tick_timers(ref, now)
+            _ = cg_recognizer_tick_timers(ref, self.handsRecognizer.now())
         }
         src.resume()
         timerSource = src
@@ -781,7 +789,7 @@ public class HandGestureRecognizing {
     /// Compiles to nothing without CG_SESSION_CAPTURE.
     private func recordSessionEvent(_ event: String, _ fields: [String: Any] = [:]) {
         #if CG_SESSION_CAPTURE
-        let t = Date().timeIntervalSince1970
+        let t = handsRecognizer.now()
         pipelineQueue.async { [weak self] in
             guard let self, let recorder = self.sessionRecorderRef else { return }
             let json = (try? JSONSerialization.data(withJSONObject: fields))
@@ -835,6 +843,7 @@ extension HandGestureRecognizing {
             throw SessionCaptureError.notEnoughSpace(availableBytes: free, minimumBytes: minimumFreeBytes)
         }
         // Before anything is created, so a camera that cannot record leaves no bundle.
+        try handsRecognizer.applyTargetFPS()
         let videoFormat = try includesVideo ? handsRecognizer.sessionVideoFormat() : nil
 
         let strings = CStrings()
@@ -849,6 +858,8 @@ extension HandGestureRecognizing {
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let camera = handsRecognizer.sessionCameraInfo()
 
+        var extra = extra
+        extra["target_fps"] = handsRecognizer.targetFPS.map(String.init) ?? "auto"
         var pairs = extra.sorted { $0.key < $1.key }.map {
             cg_session_kv(key: strings.make($0.key), value: strings.make($0.value))
         }

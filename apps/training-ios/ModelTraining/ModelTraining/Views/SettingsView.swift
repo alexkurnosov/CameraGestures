@@ -156,15 +156,21 @@ struct SettingsView: View {
                 
                 VStack(alignment: .leading) {
                     Text("Target FPS")
-                    Text("\(appSettings.targetFPS) fps")
+                    Text("Used from the next camera start")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
                 
                 Spacer()
                 
-                Stepper("", value: $appSettings.targetFPS, in: 15...60, step: 15)
-                    .labelsHidden()
+                Picker("Target FPS", selection: $appSettings.targetFPS) {
+                    Text("Auto").tag(Int?.none)
+                    ForEach([15, 24, 30], id: \.self) { fps in
+                        Text("\(fps)").tag(Int?.some(fps))
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 180)
             }
             
             // Detection Settings
@@ -567,7 +573,7 @@ struct SettingsView: View {
     private func resetAllSettings() {
         appSettings.colorScheme = nil
         appSettings.preferredCamera = 0
-        appSettings.targetFPS = 30
+        appSettings.targetFPS = nil
         appSettings.confidenceThreshold = 0.7
         appSettings.enableHapticFeedback = true
         appSettings.showDebugInfo = false

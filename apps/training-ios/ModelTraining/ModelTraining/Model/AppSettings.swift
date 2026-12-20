@@ -30,7 +30,8 @@ enum BalanceStrategy: String, CaseIterable, Identifiable {
 class AppSettings: ObservableObject {
     @Published var colorScheme: ColorScheme? = nil
     @Published var preferredCamera: Int = 0
-    @Published var targetFPS: Int = 30
+    /// Nil is Auto. Not saved, so a lock set for a test recording ends with the app.
+    @Published var targetFPS: Int?
     @Published var confidenceThreshold: Float = 0.7
     @Published var enableHapticFeedback = true
     @Published var showDebugInfo = false

@@ -120,8 +120,9 @@ final class SessionVideoWriter {
     }
 
     /// Closes the file and returns the remaining notes. Blocks until the file
-    /// is complete. Call once, after the last `append`.
-    func finish() -> [SessionVideoNote] {
+    /// is complete. Call once, after the last `append`. `timestamp` is the
+    /// current time on the shot clock.
+    func finish(at timestamp: Double) -> [SessionVideoNote] {
         queue.sync {
             closeSkipRun()
             if sessionStarted {
@@ -134,7 +135,7 @@ final class SessionVideoWriter {
             }
             var fields: [String: Any] = ["frames_written": framesWritten, "frames_skipped": framesSkipped]
             if let error = writer.error { fields["error"] = error.localizedDescription }
-            add(SessionVideoNote(event: "video_finished", timestamp: Date().timeIntervalSince1970, fields: fields))
+            add(SessionVideoNote(event: "video_finished", timestamp: timestamp, fields: fields))
         }
         return takeNotes()
     }
