@@ -50,6 +50,8 @@ set(CG_SOURCES
     src/hand_gesture_recognizing/HoldDetector.cpp
     src/hand_gesture_recognizing/PrefixMatcher.cpp
     src/hand_gesture_recognizing/HandGestureRecognizing.cpp
+    # Motion energy Stage 2: hand slots
+    src/hand_gesture_recognizing/HandTracker.cpp
 )
 
 if(CG_SESSION_CAPTURE)

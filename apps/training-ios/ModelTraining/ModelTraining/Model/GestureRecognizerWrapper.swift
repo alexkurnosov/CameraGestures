@@ -8,7 +8,7 @@ class GestureRecognizerWrapper: ObservableObject {
 
     // Combine publishers — callbacks are set ONCE; multiple views subscribe
     let gestureDetected = PassthroughSubject<DetectedGesture, Never>()
-    let handTrackingUpdate = PassthroughSubject<HandShot, Never>()
+    let handTrackingUpdate = PassthroughSubject<[TrackedHand], Never>()
     let statusChanged = PassthroughSubject<GestureRecognizingStatus, Never>()
 
     @Published var isRecognizing: Bool = false
@@ -16,9 +16,9 @@ class GestureRecognizerWrapper: ObservableObject {
     @Published var confidence: Float = 0.0
     @Published var lastError: String?
 
-    // Phase 1 gate state (updated via motionGateUpdateCallback)
-    @Published var motionGateState: MotionGateState = .closed
-    @Published var gateBufferCount: Int = 0
+    // Phase 1 gate state per hand slot (updated via motionGateUpdateCallback)
+    @Published var motionGateStates: [MotionGateState] = [.closed, .closed]
+    @Published var gateBufferCounts: [Int] = [0, 0]
     var gateBufferCap: Int { recognizer.getConfig().gestureBufferSize }
 
     // Phase 2 telemetry (updated via holdsModeTelemetryCallback)
@@ -49,16 +49,17 @@ class GestureRecognizerWrapper: ObservableObject {
         recognizer.gestureDetectionCallback = { [weak self] gesture in
             DispatchQueue.main.async { self?.gestureDetected.send(gesture) }
         }
-        recognizer.handTrackingUpdateCallback = { [weak self] handshot in
-            DispatchQueue.main.async { self?.handTrackingUpdate.send(handshot) }
+        recognizer.handTrackingUpdateCallback = { [weak self] hands in
+            DispatchQueue.main.async { self?.handTrackingUpdate.send(hands) }
         }
         recognizer.statusChangeCallback = { [weak self] status in
             DispatchQueue.main.async { self?.statusChanged.send(status) }
         }
-        recognizer.motionGateUpdateCallback = { [weak self] state, count in
+        recognizer.motionGateUpdateCallback = { [weak self] slot, state, count in
             DispatchQueue.main.async {
-                self?.motionGateState = state
-                self?.gateBufferCount = count
+                guard let self, self.motionGateStates.indices.contains(slot) else { return }
+                self.motionGateStates[slot] = state
+                self.gateBufferCounts[slot] = count
             }
         }
         recognizer.holdsModeTelemetryCallback = { [weak self] telemetry in

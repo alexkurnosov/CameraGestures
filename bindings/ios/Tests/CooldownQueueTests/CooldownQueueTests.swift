@@ -16,10 +16,11 @@ final class CooldownQueueTests: XCTestCase {
         var suppressed: [String] = []
 
         func submit(_ gesture: String, at now: TimeInterval) {
-            switch queue.submit(gesture, now: now, cooldown: 1.0) {
+            switch queue.submit(gesture, id: gesture, slot: 0, now: now, cooldown: 1.0) {
             case .emit:               emitted.append(gesture)
             case .queued(let old?):   suppressed.append(old)
             case .queued(nil):        break
+            case .dropped:            XCTFail("one hand never drops")
             }
         }
 
@@ -39,20 +40,60 @@ final class CooldownQueueTests: XCTestCase {
 
     func testEmittingTheHeldGestureStartsANewWindow() {
         var queue = CooldownQueue<String>()
-        _ = queue.submit("a", now: 0.0, cooldown: 1.0)
-        _ = queue.submit("b", now: 0.5, cooldown: 1.0)
+        _ = queue.submit("a", id: "a", slot: 0, now: 0.0, cooldown: 1.0)
+        _ = queue.submit("b", id: "b", slot: 0, now: 0.5, cooldown: 1.0)
         XCTAssertEqual(queue.expire(now: 1.0), "b")
         XCTAssertEqual(queue.cooldownEnd, 2.0)
 
         // Still inside the new window, so this one is held, not emitted.
-        XCTAssertFalse(isEmit(queue.submit("c", now: 1.5, cooldown: 1.0)))
+        XCTAssertFalse(isEmit(queue.submit("c", id: "c", slot: 0, now: 1.5, cooldown: 1.0)))
     }
 
     func testAWindowWithNothingHeldEndsTheCooldown() {
         var queue = CooldownQueue<String>()
-        _ = queue.submit("a", now: 0.0, cooldown: 1.0)
+        _ = queue.submit("a", id: "a", slot: 0, now: 0.0, cooldown: 1.0)
         XCTAssertNil(queue.expire(now: 1.0))
         XCTAssertNil(queue.cooldownEnd)
-        XCTAssertTrue(isEmit(queue.submit("b", now: 1.1, cooldown: 1.0)))
+        XCTAssertTrue(isEmit(queue.submit("b", id: "b", slot: 0, now: 1.1, cooldown: 1.0)))
+    }
+
+    // Motion energy Stage 2: two hands.
+
+    private func isDropped(_ s: CooldownQueue<String>.Submission) -> Bool {
+        if case .dropped = s { return true }
+        return false
+    }
+
+    func testTheSameGestureFromTheOtherHandIsDroppedInsideTheWindow() {
+        var queue = CooldownQueue<String>()
+        XCTAssertTrue(isEmit(queue.submit("thumbs up, left", id: "thumbs_up", slot: 0, now: 0.0, cooldown: 1.0)))
+        XCTAssertTrue(isDropped(queue.submit("thumbs up, right", id: "thumbs_up", slot: 1, now: 0.1, cooldown: 1.0)))
+        // Nothing is held, so the window ends with nothing to emit.
+        XCTAssertNil(queue.expire(now: 1.0))
+    }
+
+    func testTheSameGestureFromTheSameHandIsStillHeld() {
+        var queue = CooldownQueue<String>()
+        _ = queue.submit("first", id: "thumbs_up", slot: 0, now: 0.0, cooldown: 1.0)
+        XCTAssertFalse(isDropped(queue.submit("again", id: "thumbs_up", slot: 0, now: 0.5, cooldown: 1.0)))
+        XCTAssertEqual(queue.expire(now: 1.0), "again")
+    }
+
+    func testADifferentGestureFromTheOtherHandStillWaits() {
+        var queue = CooldownQueue<String>()
+        _ = queue.submit("thumbs up", id: "thumbs_up", slot: 0, now: 0.0, cooldown: 1.0)
+        XCTAssertFalse(isDropped(queue.submit("victory", id: "victory", slot: 1, now: 0.2, cooldown: 1.0)))
+        // A drop leaves the held gesture in place.
+        XCTAssertTrue(isDropped(queue.submit("thumbs up", id: "thumbs_up", slot: 1, now: 0.3, cooldown: 1.0)))
+        XCTAssertEqual(queue.expire(now: 1.0), "victory")
+    }
+
+    func testTheHeldGestureOpensTheNextWindowForItsHand() {
+        var queue = CooldownQueue<String>()
+        _ = queue.submit("a", id: "a", slot: 0, now: 0.0, cooldown: 1.0)
+        _ = queue.submit("b", id: "b", slot: 1, now: 0.5, cooldown: 1.0)
+        XCTAssertEqual(queue.expire(now: 1.0), "b")
+        // "b" from hand 0 is the other hand now.
+        XCTAssertTrue(isDropped(queue.submit("b", id: "b", slot: 0, now: 1.2, cooldown: 1.0)))
     }
 }

@@ -23,7 +23,7 @@ public:
         enum class Kind { still_closed, opened, still_open, cycle_ended };
         // Why a cycle ended (only meaningful for cycle_ended). When the energy
         // and the buffer cap both close the gate on the same frame, low_energy wins.
-        enum class EndReason { none, absent_frame, low_energy, buffer_cap };
+        enum class EndReason { none, hand_lost, low_energy, buffer_cap };
         Kind                   kind;
         int                    buffer_count = 0;
         std::vector<cg_handshot> cycle_buffer; // only set for cycle_ended

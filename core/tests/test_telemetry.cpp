@@ -85,14 +85,14 @@ struct Stream {
 // Records everything the recognizer reports.
 struct Recorder {
     std::vector<cg_frame_telemetry> rows;
-    struct Event { int kind; int reason; double t; double commit_dl; double min_buf_dl; };
+    struct Event { int kind; int reason; double t; double commit_dl; double min_buf_dl; int slot; };
     std::vector<Event> events;
 
     void attach(HandGestureRecognizing& r) {
         r.on_frame_telemetry = [this](const cg_frame_telemetry& row) { rows.push_back(row); };
         r.on_decision_event  = [this](const cg_decision_event& e) {
             events.push_back({e.kind, e.reason, e.timestamp,
-                              e.commit_deadline, e.min_buffer_deadline});
+                              e.commit_deadline, e.min_buffer_deadline, e.slot});
         };
     }
     std::vector<Event> ofKind(int kind) const {
@@ -105,7 +105,7 @@ struct Recorder {
 // Feed shots and tick timers at each shot time, as the replay rig does.
 void run(HandGestureRecognizing& r, const std::vector<cg_handshot>& shots) {
     for (const auto& s : shots) {
-        r.processShot(s);
+        r.processShot(s, s.is_absent ? -1 : 0);
         r.tickTimers(s.timestamp);
     }
 }
@@ -163,7 +163,7 @@ TEST(FrameTelemetry, OneRowPerShotThroughCApi) {
     s.move(40, 3.0f).still(20).absent(5).move(35, 1.2f); // 100 shots, gate opens and closes
     ASSERT_EQ(s.shots.size(), 100u);
     for (const auto& shot : s.shots) {
-        cg_recognizer_process_shot(rec, &shot);
+        cg_recognizer_process_shot(rec, &shot, shot.is_absent ? -1 : 0);
         cg_recognizer_tick_timers(rec, shot.timestamp);
     }
 
@@ -176,7 +176,7 @@ TEST(FrameTelemetry, OneRowPerShotThroughCApi) {
 
     // Unsetting the callback stops the rows.
     cg_recognizer_set_frame_telemetry_callback(rec, nullptr, nullptr);
-    cg_recognizer_process_shot(rec, &s.shots.back());
+    cg_recognizer_process_shot(rec, &s.shots.back(), 0);
     EXPECT_EQ(rows.size(), 100u);
 
     cg_recognizer_destroy(rec);
@@ -194,8 +194,8 @@ TEST(FrameTelemetry, RawEnergyMatchesMotionGateEnergy) {
     cg_handshot a = poseShot(10.0, 0.0f);
     cg_handshot b = poseShot(10.04, 0.013f);
     b.landmarks[4].y += 0.02f; // not just a uniform shift
-    r.processShot(a);
-    r.processShot(b);
+    r.processShot(a, 0);
+    r.processShot(b, 0);
 
     ASSERT_EQ(rec.rows.size(), 2u);
     EXPECT_EQ(rec.rows[0].raw_energy_valid, 0); // no previous frame: the gate used 0
@@ -288,7 +288,7 @@ std::vector<Recorder::Event> cycleEnds(HandGestureRecognizingConfig cfg,
 
 TEST(DecisionEvents, CycleEndReasonsAreDistinct) {
     Stream absent_end;
-    absent_end.move(10, 3.0f).absent();
+    absent_end.move(10, 3.0f).absent(7); // past the 200 ms lost-hand limit
     auto a = cycleEnds(gateConfig(), absent_end.shots);
 
     Stream low_energy_end;
@@ -304,7 +304,7 @@ TEST(DecisionEvents, CycleEndReasonsAreDistinct) {
     ASSERT_EQ(a.size(), 1u);
     ASSERT_GE(b.size(), 1u);
     ASSERT_GE(c.size(), 1u);
-    EXPECT_EQ(a[0].reason, CG_CYCLE_END_ABSENT_FRAME);
+    EXPECT_EQ(a[0].reason, CG_CYCLE_END_HAND_LOST);
     EXPECT_EQ(b[0].reason, CG_CYCLE_END_LOW_ENERGY);
     EXPECT_EQ(c[0].reason, CG_CYCLE_END_BUFFER_CAP);
 
@@ -395,4 +395,167 @@ TEST(DecisionEvents, NamesAreStable) {
                  "t_min_buffer");
     EXPECT_STREQ(cg_decision_event_kind_name(99), "unknown");
     EXPECT_STREQ(cg_decision_event_reason_name(CG_EVENT_CYCLE_SKIPPED, 99), "unknown");
+}
+
+// ---------------------------------------------------------------------------
+// Two hands: one cycle per hand (motion energy Stage 2)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Interleaves two hands' streams frame by frame, hand a in slot 0 and hand b
+// in slot 1, and feeds them as the binding does: every hand of a frame, then a
+// timer tick at the frame time.
+void runTwoHands(HandGestureRecognizing& r, const Stream& a, const Stream& b) {
+    ASSERT_EQ(a.shots.size(), b.shots.size());
+    for (size_t i = 0; i < a.shots.size(); ++i) {
+        r.processShot(a.shots[i], 0);
+        r.processShot(b.shots[i], 1);
+        r.tickTimers(a.shots[i].timestamp);
+    }
+}
+
+// The same still hand with a different shape: the energy between it and a
+// Stream's hand is far above t_open.
+Stream otherStillHand(int frames) {
+    Stream s;
+    s.dx = shiftForEnergy(5.0f);
+    s.still(frames);
+    return s;
+}
+
+} // namespace
+
+TEST(TwoHands, StillHandsKeepBothGatesClosed) {
+    Stream a;
+    a.still(60);
+    const Stream b = otherStillHand(60);
+
+    HandGestureRecognizing r(gateConfig());
+    Recorder rec;
+    rec.attach(r);
+    runTwoHands(r, a, b);
+    EXPECT_TRUE(rec.ofKind(CG_EVENT_GATE_OPENED).empty());
+    for (const auto& row : rec.rows) EXPECT_EQ(row.gate_open, 0);
+
+    // Control: the same frames as one hand, as before Stage 2, look like motion.
+    HandGestureRecognizing one(gateConfig());
+    Recorder rec_one;
+    rec_one.attach(one);
+    for (size_t i = 0; i < a.shots.size(); ++i) {
+        one.processShot(a.shots[i], 0);
+        one.processShot(b.shots[i], 0);
+    }
+    EXPECT_FALSE(rec_one.ofKind(CG_EVENT_GATE_OPENED).empty());
+}
+
+TEST(TwoHands, RowsAndEventsCarryTheSlot) {
+    Stream a;
+    a.still(30);
+    Stream b;
+    b.move(30, 3.0f);
+
+    HandGestureRecognizing r(gateConfig());
+    Recorder rec;
+    rec.attach(r);
+    runTwoHands(r, a, b);
+
+    auto opened = rec.ofKind(CG_EVENT_GATE_OPENED);
+    ASSERT_EQ(opened.size(), 1u);
+    EXPECT_EQ(opened[0].slot, 1);
+    ASSERT_EQ(rec.rows.size(), 60u);
+    for (size_t i = 0; i < rec.rows.size(); ++i) {
+        EXPECT_EQ(rec.rows[i].slot, static_cast<int>(i % 2));
+        if (i % 2 == 0) EXPECT_EQ(rec.rows[i].gate_open, 0) << "row " << i; // the still hand
+    }
+}
+
+TEST(TwoHands, GapOf150msContinuesTheCycle) {
+    Stream s;
+    s.move(10, 3.0f);
+    s.t += 0.11; // the next shot comes 150 ms after the last one
+    s.move(10, 3.0f);
+
+    HandGestureRecognizing r(gateConfig());
+    Recorder rec;
+    rec.attach(r);
+    run(r, s.shots);
+    EXPECT_EQ(rec.ofKind(CG_EVENT_GATE_OPENED).size(), 1u);
+    EXPECT_TRUE(rec.ofKind(CG_EVENT_CYCLE_ENDED).empty());
+    EXPECT_EQ(rec.rows.back().gate_open, 1);
+}
+
+TEST(TwoHands, GapOf250msEndsTheCycle) {
+    Stream s;
+    s.move(10, 3.0f);
+    s.t += 0.21; // the next shot comes 250 ms after the last one
+    const double resume = s.t;
+    s.move(10, 3.0f);
+
+    HandGestureRecognizing r(gateConfig());
+    Recorder rec;
+    rec.attach(r);
+    run(r, s.shots);
+    auto ends = rec.ofKind(CG_EVENT_CYCLE_ENDED);
+    ASSERT_EQ(ends.size(), 1u);
+    EXPECT_EQ(ends[0].reason, CG_CYCLE_END_HAND_LOST);
+    EXPECT_EQ(ends[0].t, resume); // the hand's own shot ends it
+    EXPECT_EQ(ends[0].slot, 0);
+    // The hand starts a new cycle with no energy against the shot before the gap.
+    EXPECT_EQ(rec.ofKind(CG_EVENT_GATE_OPENED).size(), 2u);
+}
+
+TEST(TwoHands, AbsentShotsAloneDoNotEndTheCycle) {
+    Stream s;
+    s.move(10, 3.0f).absent(4).move(10, 3.0f); // 200 ms between the hand's shots
+
+    HandGestureRecognizing r(gateConfig());
+    Recorder rec;
+    rec.attach(r);
+    run(r, s.shots);
+    EXPECT_TRUE(rec.ofKind(CG_EVENT_CYCLE_ENDED).empty());
+}
+
+TEST(TwoHands, OtherHandsShotEndsALostHandsCycle) {
+    Stream a;
+    a.move(10, 3.0f);
+    Stream b = otherStillHand(20);
+
+    HandGestureRecognizing r(gateConfig());
+    Recorder rec;
+    rec.attach(r);
+    for (size_t i = 0; i < b.shots.size(); ++i) {
+        if (i < a.shots.size()) r.processShot(a.shots[i], 0);
+        r.processShot(b.shots[i], 1);
+    }
+    auto ends = rec.ofKind(CG_EVENT_CYCLE_ENDED);
+    ASSERT_EQ(ends.size(), 1u);
+    EXPECT_EQ(ends[0].reason, CG_CYCLE_END_HAND_LOST);
+    EXPECT_EQ(ends[0].slot, 0);
+    const double last_a = a.shots.back().timestamp;
+    EXPECT_GT(ends[0].t - last_a, 0.2);
+    EXPECT_LE(ends[0].t - last_a, 0.2 + kDt + 1e-9);
+}
+
+TEST(TwoHands, TimerCommitReportsItsHand) {
+    Stream a;
+    a.still(25);
+    Stream b;
+    b.move(25, 1.2f); // as in CommitReportsTheGatingDeadline: a hold on pose 2 starts T_commit
+
+    HandGestureRecognizing r(holdsConfig());
+    r.setPoseOverrideForTesting(fakePoseModel(2));
+    Recorder rec;
+    rec.attach(r);
+    runTwoHands(r, a, b);
+
+    auto holds = rec.ofKind(CG_EVENT_HOLD_COMPLETED);
+    ASSERT_FALSE(holds.empty());
+    EXPECT_EQ(holds[0].reason, CG_PREFIX_START_COMMIT_TIMER);
+    EXPECT_EQ(holds[0].slot, 1);
+    auto commits = rec.ofKind(CG_EVENT_COMMIT_FIRED);
+    ASSERT_FALSE(commits.empty()); // the hand keeps moving, so the gate opens again
+    EXPECT_EQ(commits[0].reason, CG_COMMIT_T_COMMIT);
+    EXPECT_EQ(commits[0].slot, 1);
+    for (const auto& e : rec.events) EXPECT_EQ(e.slot, 1) << "event kind " << e.kind;
 }

@@ -3,8 +3,10 @@
 #include "HoldDetector.hpp"
 #include "PrefixMatcher.hpp"
 #include "GestureModel.hpp"
+#include "HandTracker.hpp"
 #include "CameraGestures/Types.h"
 #include "CameraGestures/HandGestureRecognizing.h"
+#include <array>
 #include <functional>
 #include <optional>
 #include <memory>
@@ -57,11 +59,12 @@ struct DetectedGestureInfo {
     cg_gesture_prediction prediction;
     cg_handfilm_ref       film;          // caller must NOT destroy; valid only during callback
     int                   candidate_set_size = -1; // -1 = unrestricted
+    int                   slot = 0;      // the hand the gesture came from
 };
 
 using GestureCallback      = std::function<void(const DetectedGestureInfo&)>;
-using GateUpdateCallback   = std::function<void(MotionGateState, int buffer_count)>;
-using HoldsTelemetryCallback = std::function<void(int pose_id, float confidence,
+using GateUpdateCallback   = std::function<void(int slot, MotionGateState, int buffer_count)>;
+using HoldsTelemetryCallback = std::function<void(int slot, int pose_id, float confidence,
                                                    const std::vector<int>& observed_seq,
                                                    const std::string& matched_gesture,
                                                    const cg_handshot* rep_shot,
@@ -110,16 +113,18 @@ public:
     // Enable / disable the Phase-1 gate at runtime.
     void setGateEnabled(bool enabled);
 
-    // Main per-frame entry point — call from the camera capture callback.
+    // Main per-shot entry point. slot: the hand's slot from HandTracker, or -1
+    // for an absent shot, which only moves the time forward. Every shot first
+    // ends the cycle of any hand unseen for longer than kHandLostSec.
     // Fires on_gesture synchronously if a gesture is detected.
-    void processShot(const cg_handshot& shot);
+    void processShot(const cg_handshot& shot, int slot);
 
-    // Tick T_commit / T_min_buffer timers. Must be called by the platform
-    // layer at regular intervals (e.g. every ~10 ms on the serial queue).
-    // Returns true if a commit was fired.
+    // Tick every hand's T_commit / T_min_buffer timers. Must be called by the
+    // platform layer at regular intervals (e.g. every ~10 ms on the serial
+    // queue). Returns true if a commit was fired.
     bool tickTimers(double now);
 
-    // Reset all gate / Phase-2 state.
+    // Reset all gate / Phase-2 state of both hands.
     void resetGateState();
 
     // Accumulated in-progress handfilm (used by the Swift binding to expose
@@ -135,17 +140,24 @@ private:
     HandGestureRecognizingConfig config_;
     GestureModel*                model_      = nullptr;
 
-    std::unique_ptr<MotionGate>    gate_;
-    std::unique_ptr<HoldDetector>  hold_detector_;
-    std::unique_ptr<PrefixMatcher> prefix_matcher_;
+    // Everything one hand's cycle needs. The model, the bypass flag and the
+    // callbacks are shared.
+    struct Hand {
+        int                            slot = 0;
+        std::unique_ptr<MotionGate>    gate;
+        std::unique_ptr<HoldDetector>  hold_detector;
+        std::unique_ptr<PrefixMatcher> prefix_matcher;
 
-    // Current-cycle state
-    std::vector<cg_handshot> cycle_buffer_;
-    double                   gate_open_time_       = 0.0;
-    bool                     already_committed_    = false;
+        std::vector<cg_handshot>     cycle_buffer;
+        double                       gate_open_time    = 0.0;
+        bool                         already_committed = false;
+        // Non-null while T_commit / T_min_buffer is pending.
+        std::optional<PendingCommit> pending_commit;
 
-    // Pending commit timer state (non-null when T_commit / T_min_buffer is pending)
-    std::optional<PendingCommit> pending_commit_;
+        bool   seen           = false; // a shot arrived since the hand was last lost
+        double last_shot_time = 0.0;
+    };
+    std::array<Hand, HandTracker::kSlots> hands_;
 
     // Current film handle (rebuilt each cycle from the gate buffer)
     cg_handfilm_ref current_film_ = nullptr;
@@ -164,21 +176,25 @@ private:
     FrameScratch frame_;
     double       last_shot_time_ = 0.0;
 
-    void handleShotWithGate(const cg_handshot& shot);
-    void handleCycleEnd(std::vector<cg_handshot> buffer, double now);
-    void handlePhase2Hold(const cg_handshot& rep_shot, double start_t, double end_t);
-    void scheduleCommitOrDefer(std::set<std::string> candidate_set, double now);
+    void createPrefixMatchers(const CgPoseManifest& manifest);
+    void loseHand(Hand& hand, double now);
+    void handleShotWithGate(Hand& hand, const cg_handshot& shot);
+    void handleGateEvent(Hand& hand, MotionGate::Event event, double now);
+    void handleCycleEnd(Hand& hand, std::vector<cg_handshot> buffer, double now);
+    void handlePhase2Hold(Hand& hand, const cg_handshot& rep_shot, double start_t, double end_t);
+    void scheduleCommitOrDefer(Hand& hand, std::set<std::string> candidate_set, double now);
     // `now` timestamps the events; the deadlines are those pending when it fired.
-    void triggerPhase3Commit(const std::set<std::string>& candidate_set,
+    void triggerPhase3Commit(Hand& hand, const std::set<std::string>& candidate_set,
                              cg_commit_gate gate, double now,
                              double commit_deadline = 0.0, double min_buffer_deadline = 0.0);
-    void recognizeRestricted(cg_handfilm_ref film, const std::set<std::string>& candidates,
-                             double now);
-    void recognizeUnrestricted(cg_handfilm_ref film, double now);
-    void emitGesture(cg_handfilm_ref film, const cg_gesture_prediction& pred, int candidate_set_size);
-    void reportGateUpdate();
+    void recognizeRestricted(int slot, cg_handfilm_ref film,
+                             const std::set<std::string>& candidates, double now);
+    void recognizeUnrestricted(int slot, cg_handfilm_ref film, double now);
+    void emitGesture(int slot, cg_handfilm_ref film, const cg_gesture_prediction& pred,
+                     int candidate_set_size);
+    void reportGateUpdate(const Hand& hand);
     cg_handfilm_ref makeFilm(const std::vector<cg_handshot>& shots);
-    void cancelPendingCommit();
+    void resetHand(Hand& hand);
 
     // Pose model access, routed through the test override when one is set.
     bool                  poseAvailable() const;
@@ -186,7 +202,7 @@ private:
     const CgPoseManifest* poseManifest() const;
 
     // Telemetry emission; no-ops when the corresponding callback is unset.
-    void reportFrameTelemetry(const cg_handshot& shot);
+    void reportFrameTelemetry(const cg_handshot& shot, int slot);
     void reportEvent(const cg_decision_event& ev);
-    void reportCycleEnded(cg_cycle_end_reason reason, int buffer_count, double now);
+    void reportCycleEnded(int slot, cg_cycle_end_reason reason, int buffer_count, double now);
 };

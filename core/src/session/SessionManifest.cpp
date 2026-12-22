@@ -84,11 +84,13 @@ static json candidateList(const cg_decision_event& e) {
     return ids;
 }
 
-// Same fields per kind as replay_rig --telemetry, plus "track".
+// Same fields per kind as replay_rig --telemetry, plus "track" (MediaPipe hand
+// index of the last recorded shot) and "slot" (the hand the event is about).
 std::string decisionEventLine(const cg_decision_event& e, int track_index) {
     json j;
     j["t"]      = e.timestamp;
     j["track"]  = track_index;
+    j["slot"]   = e.slot;
     j["source"] = "core";
     j["event"]  = cg_decision_event_kind_name(e.kind);
     j["reason"] = cg_decision_event_reason_name(e.kind, e.reason);

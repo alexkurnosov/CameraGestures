@@ -22,7 +22,7 @@ cg_prefix_action toCPrefixAction(PrefixMatcher::Action::Kind k) {
 cg_cycle_end_reason toCEndReason(MotionGate::Event::EndReason r) {
     using R = MotionGate::Event::EndReason;
     switch (r) {
-    case R::absent_frame: return CG_CYCLE_END_ABSENT_FRAME;
+    case R::hand_lost:    return CG_CYCLE_END_HAND_LOST;
     case R::low_energy:   return CG_CYCLE_END_LOW_ENERGY;
     case R::buffer_cap:   return CG_CYCLE_END_BUFFER_CAP;
     case R::none:         break;
@@ -45,14 +45,17 @@ std::vector<const char*> cStrings(const std::set<std::string>& ids) {
 
 HandGestureRecognizing::HandGestureRecognizing(const HandGestureRecognizingConfig& cfg)
     : config_(cfg) {
-    gate_ = std::make_unique<MotionGate>(cfg.motion_gate, cfg.gesture_buffer_size);
-
-    if (cfg.holds.has_value()) {
-        const auto& h = *cfg.holds;
-        hold_detector_ = std::make_unique<HoldDetector>(
-            HoldDetectorConfig{h.t_hold, h.k_hold_ms, h.smooth_k_ms});
-        // PrefixMatcher is created once setGestureModel() is called and
-        // model.poseManifest() is available.
+    for (int i = 0; i < HandTracker::kSlots; ++i) {
+        Hand& hand = hands_[i];
+        hand.slot = i;
+        hand.gate = std::make_unique<MotionGate>(cfg.motion_gate, cfg.gesture_buffer_size);
+        if (cfg.holds.has_value()) {
+            const auto& h = *cfg.holds;
+            hand.hold_detector = std::make_unique<HoldDetector>(
+                HoldDetectorConfig{h.t_hold, h.k_hold_ms, h.smooth_k_ms});
+            // PrefixMatcher is created once setGestureModel() is called and
+            // model.poseManifest() is available.
+        }
     }
 }
 
@@ -64,23 +67,23 @@ HandGestureRecognizing::~HandGestureRecognizing() {
 // Public API
 // ---------------------------------------------------------------------------
 
+void HandGestureRecognizing::createPrefixMatchers(const CgPoseManifest& manifest) {
+    for (auto& hand : hands_) hand.prefix_matcher = std::make_unique<PrefixMatcher>(manifest);
+}
+
 void HandGestureRecognizing::setGestureModel(GestureModel* model) {
     model_ = model;
     // If holds-mode is configured and the model has a pose manifest, create
-    // the PrefixMatcher now.
+    // the PrefixMatchers now.
     if (config_.holds.has_value() && model_ && model_->isPoseLoaded()) {
         const CgPoseManifest* manifest = model_->poseManifest();
-        if (manifest) {
-            prefix_matcher_ = std::make_unique<PrefixMatcher>(*manifest);
-        }
+        if (manifest) createPrefixMatchers(*manifest);
     }
 }
 
 void HandGestureRecognizing::setPoseOverrideForTesting(PoseOverrideForTesting override_) {
     pose_override_ = std::move(override_);
-    if (config_.holds.has_value()) {
-        prefix_matcher_ = std::make_unique<PrefixMatcher>(pose_override_->manifest);
-    }
+    if (config_.holds.has_value()) createPrefixMatchers(pose_override_->manifest);
 }
 
 void HandGestureRecognizing::setGateEnabled(bool enabled) {
@@ -88,53 +91,78 @@ void HandGestureRecognizing::setGateEnabled(bool enabled) {
     if (!enabled) resetGateState();
 }
 
-void HandGestureRecognizing::processShot(const cg_handshot& shot) {
+void HandGestureRecognizing::processShot(const cg_handshot& shot, int slot) {
     frame_          = FrameScratch{};
     last_shot_time_ = shot.timestamp;
+    if (slot >= HandTracker::kSlots) slot = -1;
 
     if (config_.gate_enabled) {
-        handleShotWithGate(shot);
+        // A shot, not a timer tick, ends a lost hand's cycle, so a replay that
+        // feeds the same shots makes the same decisions. This includes the
+        // shot's own hand after a long gap.
+        for (auto& hand : hands_) {
+            if (hand.seen && handLost(hand.last_shot_time, shot.timestamp)) {
+                loseHand(hand, shot.timestamp);
+            }
+        }
+        if (slot >= 0 && !shot.is_absent) {
+            Hand& hand = hands_[slot];
+            hand.seen           = true;
+            hand.last_shot_time = shot.timestamp;
+            handleShotWithGate(hand, shot);
+        }
     } else {
         // Legacy per-film mode: no gate, recognition fires from handfilm stream.
         // (Training App v2 always uses gate-enabled; this path exists for parity.)
     }
 
-    reportFrameTelemetry(shot);
+    reportFrameTelemetry(shot, shot.is_absent ? -1 : slot);
 }
 
 bool HandGestureRecognizing::tickTimers(double now) {
-    if (!pending_commit_) return false;
-    if (already_committed_) { cancelPendingCommit(); return false; }
+    bool fired = false;
+    for (auto& hand : hands_) {
+        if (!hand.pending_commit) continue;
+        if (hand.already_committed) { hand.pending_commit.reset(); continue; }
 
-    auto& pc = *pending_commit_;
+        auto& pc = *hand.pending_commit;
 
-    // Wait for min-buffer first.
-    if (pc.min_buffer_deadline > 0.0 && now < pc.min_buffer_deadline) return false;
-    // Then wait for T_commit.
-    if (now < pc.commit_deadline) return false;
+        // Wait for min-buffer first.
+        if (pc.min_buffer_deadline > 0.0 && now < pc.min_buffer_deadline) continue;
+        // Then wait for T_commit.
+        if (now < pc.commit_deadline) continue;
 
-    // Both deadlines satisfied — fire. The later of the two is the one that gated it.
-    auto   candidate_set = pc.candidate_set;
-    double commit_dl     = pc.commit_deadline;
-    double min_buf_dl    = pc.min_buffer_deadline;
-    cancelPendingCommit();
-    cg_commit_gate gate = (min_buf_dl > commit_dl) ? CG_COMMIT_T_MIN_BUFFER : CG_COMMIT_T_COMMIT;
-    triggerPhase3Commit(candidate_set, gate, now, commit_dl, min_buf_dl);
-    return true;
+        // Both deadlines satisfied — fire. The later of the two is the one that gated it.
+        auto   candidate_set = pc.candidate_set;
+        double commit_dl     = pc.commit_deadline;
+        double min_buf_dl    = pc.min_buffer_deadline;
+        hand.pending_commit.reset();
+        cg_commit_gate gate = (min_buf_dl > commit_dl) ? CG_COMMIT_T_MIN_BUFFER : CG_COMMIT_T_COMMIT;
+        triggerPhase3Commit(hand, candidate_set, gate, now, commit_dl, min_buf_dl);
+        fired = true;
+    }
+    return fired;
 }
 
 void HandGestureRecognizing::resetGateState() {
-    if (gate_->state() == MotionGateState::open) {
-        reportCycleEnded(CG_CYCLE_END_EXTERNAL_RESET,
-                         static_cast<int>(cycle_buffer_.size()), last_shot_time_);
+    for (auto& hand : hands_) {
+        if (hand.gate->state() == MotionGateState::open) {
+            reportCycleEnded(hand.slot, CG_CYCLE_END_EXTERNAL_RESET,
+                             static_cast<int>(hand.cycle_buffer.size()), last_shot_time_);
+        }
+        resetHand(hand);
+        hand.seen = false;
+        reportGateUpdate(hand);
     }
-    gate_->reset();
-    if (hold_detector_) hold_detector_->reset();
-    if (prefix_matcher_) prefix_matcher_->reset();
-    cycle_buffer_.clear();
-    already_committed_ = false;
-    cancelPendingCommit();
-    reportGateUpdate();
+}
+
+void HandGestureRecognizing::resetHand(Hand& hand) {
+    hand.gate->reset();
+    if (hand.hold_detector)  hand.hold_detector->reset();
+    if (hand.prefix_matcher) hand.prefix_matcher->reset();
+    hand.cycle_buffer.clear();
+    hand.already_committed = false;
+    hand.pending_commit.reset();
 }
 
 cg_handfilm_ref HandGestureRecognizing::borrowCurrentFilm() {
@@ -145,67 +173,89 @@ cg_handfilm_ref HandGestureRecognizing::borrowCurrentFilm() {
 // Private — gate logic
 // ---------------------------------------------------------------------------
 
-void HandGestureRecognizing::handleShotWithGate(const cg_handshot& shot) {
-    auto event = gate_->process(shot);
+void HandGestureRecognizing::loseHand(Hand& hand, double now) {
+    hand.seen = false;
+    // The gate treats an absent shot as the hand leaving: it ends an open
+    // cycle with hand_lost and forgets the previous frame.
+    cg_handshot absent{};
+    absent.timestamp  = now;
+    absent.handedness = CG_HAND_UNKNOWN;
+    absent.is_absent  = 1;
+    const bool was_open = hand.gate->state() == MotionGateState::open;
+    handleGateEvent(hand, hand.gate->process(absent), now);
+    if (was_open) reportGateUpdate(hand);
+}
+
+void HandGestureRecognizing::handleShotWithGate(Hand& hand, const cg_handshot& shot) {
+    auto event = hand.gate->process(shot);
     frame_.raw_energy       = event.energy;
     frame_.raw_energy_valid = event.energy_valid;
 
-    switch (event.kind) {
-    case MotionGate::Event::Kind::still_closed:
-        break;
-
-    case MotionGate::Event::Kind::opened: {
-        cg_decision_event ev{};
-        ev.kind      = CG_EVENT_GATE_OPENED;
-        ev.timestamp = shot.timestamp;
-        reportEvent(ev);
-        cycle_buffer_.clear();
-        gate_open_time_    = shot.timestamp;
-        already_committed_ = false;
-        cancelPendingCommit();
-        if (hold_detector_)  hold_detector_->reset();
-        if (prefix_matcher_) prefix_matcher_->reset();
-        break;
-    }
-
-    case MotionGate::Event::Kind::still_open:
-        cycle_buffer_.push_back(shot);
+    if (event.kind == MotionGate::Event::Kind::still_open) {
+        hand.cycle_buffer.push_back(shot);
         // Phase-2 hold detection.
-        if (hold_detector_ && poseAvailable()) {
-            auto hold_event = hold_detector_->process(shot);
+        if (hand.hold_detector && poseAvailable()) {
+            auto hold_event = hand.hold_detector->process(shot);
             frame_.smoothed_valid  = hold_event.energy_valid;
             frame_.smoothed_energy = hold_event.smoothed_energy;
             frame_.hold_run_frames = hold_event.hold_run_frames;
             frame_.hold_run_ms     = hold_event.hold_run_ms;
             if (hold_event.hold_detected) {
-                handlePhase2Hold(hold_event.rep_shot,
+                handlePhase2Hold(hand, hold_event.rep_shot,
                                  hold_event.start_time, hold_event.end_time);
             }
         }
+    } else {
+        handleGateEvent(hand, std::move(event), shot.timestamp);
+    }
+
+    reportGateUpdate(hand);
+}
+
+// Gate events other than still_open, whether a shot or a lost hand caused them.
+void HandGestureRecognizing::handleGateEvent(Hand& hand, MotionGate::Event event, double now) {
+    switch (event.kind) {
+    case MotionGate::Event::Kind::still_closed:
+    case MotionGate::Event::Kind::still_open:
         break;
 
-    case MotionGate::Event::Kind::cycle_ended:
-        reportCycleEnded(toCEndReason(event.end_reason),
-                         static_cast<int>(event.cycle_buffer.size()), shot.timestamp);
-        cancelPendingCommit();
-        handleCycleEnd(std::move(event.cycle_buffer), shot.timestamp);
+    case MotionGate::Event::Kind::opened: {
+        cg_decision_event ev{};
+        ev.kind      = CG_EVENT_GATE_OPENED;
+        ev.slot      = hand.slot;
+        ev.timestamp = now;
+        reportEvent(ev);
+        hand.cycle_buffer.clear();
+        hand.gate_open_time    = now;
+        hand.already_committed = false;
+        hand.pending_commit.reset();
+        if (hand.hold_detector)  hand.hold_detector->reset();
+        if (hand.prefix_matcher) hand.prefix_matcher->reset();
         break;
     }
 
-    reportGateUpdate();
+    case MotionGate::Event::Kind::cycle_ended:
+        reportCycleEnded(hand.slot, toCEndReason(event.end_reason),
+                         static_cast<int>(event.cycle_buffer.size()), now);
+        hand.pending_commit.reset();
+        handleCycleEnd(hand, std::move(event.cycle_buffer), now);
+        break;
+    }
 }
 
-void HandGestureRecognizing::handleCycleEnd(std::vector<cg_handshot> buffer, double now) {
+void HandGestureRecognizing::handleCycleEnd(Hand& hand, std::vector<cg_handshot> buffer,
+                                            double now) {
     cg_decision_event skip{};
     skip.kind         = CG_EVENT_CYCLE_SKIPPED;
+    skip.slot         = hand.slot;
     skip.timestamp    = now;
     skip.buffer_count = static_cast<int>(buffer.size());
 
     // Holds mode: if Phase 2 already committed this cycle, skip Phase 3.
-    if (already_committed_) {
-        already_committed_ = false;
-        cycle_buffer_.clear();
-        if (prefix_matcher_) prefix_matcher_->reset();
+    if (hand.already_committed) {
+        hand.already_committed = false;
+        hand.cycle_buffer.clear();
+        if (hand.prefix_matcher) hand.prefix_matcher->reset();
         skip.reason = CG_CYCLE_SKIP_ALREADY_COMMITTED;
         reportEvent(skip);
         return;
@@ -232,17 +282,17 @@ void HandGestureRecognizing::handleCycleEnd(std::vector<cg_handshot> buffer, dou
     if (config_.gate_enabled && config_.holds.has_value()) {
         // Gate-close commit path.
         std::optional<std::set<std::string>> candidate_set;
-        if (prefix_matcher_) candidate_set = prefix_matcher_->gateCloseCommitSet();
-        if (prefix_matcher_) prefix_matcher_->reset();
-        cycle_buffer_.clear();
+        if (hand.prefix_matcher) candidate_set = hand.prefix_matcher->gateCloseCommitSet();
+        if (hand.prefix_matcher) hand.prefix_matcher->reset();
+        hand.cycle_buffer.clear();
 
         if (candidate_set && !bypass_phase2) {
-            recognizeRestricted(film, *candidate_set, now);
+            recognizeRestricted(hand.slot, film, *candidate_set, now);
         } else {
-            recognizeUnrestricted(film, now);
+            recognizeUnrestricted(hand.slot, film, now);
         }
     } else {
-        recognizeUnrestricted(film, now);
+        recognizeUnrestricted(hand.slot, film, now);
     }
 
     cg_handfilm_destroy(film);
@@ -253,20 +303,22 @@ void HandGestureRecognizing::handleCycleEnd(std::vector<cg_handshot> buffer, dou
 // ---------------------------------------------------------------------------
 
 void HandGestureRecognizing::handlePhase2Hold(
-        const cg_handshot& rep_shot, double start_t, double end_t) {
+        Hand& hand, const cg_handshot& rep_shot, double start_t, double end_t) {
     if (!config_.holds.has_value()) return;
     const auto& holds_cfg = *config_.holds;
 
-    if ((!model_ && !pose_override_) || !prefix_matcher_) return;
+    if ((!model_ && !pose_override_) || !hand.prefix_matcher) return;
+    PrefixMatcher& matcher = *hand.prefix_matcher;
 
     cg_decision_event hold_ev{};
     hold_ev.kind            = CG_EVENT_HOLD_COMPLETED;
+    hold_ev.slot            = hand.slot;
     hold_ev.reason          = CG_PREFIX_NOT_OBSERVED;
     hold_ev.timestamp       = end_t;
     hold_ev.hold_start_time = start_t;
     hold_ev.rep_shot_time   = rep_shot.timestamp;
     auto reportHold = [&](int reason) {
-        const auto& seq    = prefix_matcher_->observedSequence();
+        const auto& seq    = matcher.observedSequence();
         hold_ev.reason       = reason;
         hold_ev.observed_seq = seq.data();
         hold_ev.n_observed   = static_cast<int>(seq.size());
@@ -296,8 +348,8 @@ void HandGestureRecognizing::handlePhase2Hold(
     if (confidence < holds_cfg.tau_pose_confidence) {
         // Report telemetry but don't advance the sequence.
         if (on_holds_telemetry) {
-            on_holds_telemetry(pose_id, confidence,
-                               prefix_matcher_->observedSequence(), "",
+            on_holds_telemetry(hand.slot, pose_id, confidence,
+                               matcher.observedSequence(), "",
                                &rep_shot, norm_coords);
         }
         reportHold(CG_PREFIX_NOT_OBSERVED);
@@ -308,16 +360,16 @@ void HandGestureRecognizing::handlePhase2Hold(
         ? poseManifest()->clusterKind(pose_id)
         : CgClusterKind::unconfirmed;
 
-    auto action = prefix_matcher_->observe(pose_id, kind);
+    auto action = matcher.observe(pose_id, kind);
 
     // Telemetry
     if (on_holds_telemetry) {
         std::string matched;
-        if (auto cs = prefix_matcher_->gateCloseCommitSet()) {
+        if (auto cs = matcher.gateCloseCommitSet()) {
             if (!cs->empty()) matched = *cs->begin();
         }
-        on_holds_telemetry(pose_id, confidence,
-                           prefix_matcher_->observedSequence(), matched,
+        on_holds_telemetry(hand.slot, pose_id, confidence,
+                           matcher.observedSequence(), matched,
                            &rep_shot, norm_coords);
     }
 
@@ -329,55 +381,55 @@ void HandGestureRecognizing::handlePhase2Hold(
     switch (action.kind) {
     case PrefixMatcher::Action::Kind::no_prefix:
     case PrefixMatcher::Action::Kind::idle_discard:
-        cancelPendingCommit();
-        prefix_matcher_->reset();
-        reportCycleEnded(CG_CYCLE_END_PHASE2_DISCARD,
-                         static_cast<int>(cycle_buffer_.size()), end_t);
-        cycle_buffer_.clear();
-        gate_->reset();
+        hand.pending_commit.reset();
+        matcher.reset();
+        reportCycleEnded(hand.slot, CG_CYCLE_END_PHASE2_DISCARD,
+                         static_cast<int>(hand.cycle_buffer.size()), end_t);
+        hand.cycle_buffer.clear();
+        hand.gate->reset();
         break;
 
     case PrefixMatcher::Action::Kind::live_prefix:
-        cancelPendingCommit();
+        hand.pending_commit.reset();
         break;
 
     case PrefixMatcher::Action::Kind::commit_now:
-        cancelPendingCommit();
-        scheduleCommitOrDefer(action.candidate_set, now);
+        hand.pending_commit.reset();
+        scheduleCommitOrDefer(hand, action.candidate_set, now);
         break;
 
     case PrefixMatcher::Action::Kind::start_commit_timer: {
-        cancelPendingCommit();
+        hand.pending_commit.reset();
         double commit_dl = now + holds_cfg.t_commit_ms / 1000.0;
         // min-buffer check
-        double elapsed_ms = (now - gate_open_time_) * 1000.0;
+        double elapsed_ms = (now - hand.gate_open_time) * 1000.0;
         double min_buf_dl = 0.0;
         if (elapsed_ms < holds_cfg.t_min_buffer_ms) {
-            min_buf_dl = gate_open_time_ + holds_cfg.t_min_buffer_ms / 1000.0;
+            min_buf_dl = hand.gate_open_time + holds_cfg.t_min_buffer_ms / 1000.0;
         }
-        pending_commit_ = PendingCommit{action.candidate_set, commit_dl, min_buf_dl};
+        hand.pending_commit = PendingCommit{action.candidate_set, commit_dl, min_buf_dl};
         break;
     }
 
     case PrefixMatcher::Action::Kind::idle_reset:
-        cancelPendingCommit();
-        prefix_matcher_->reset();
-        reportCycleEnded(CG_CYCLE_END_PHASE2_DISCARD,
-                         static_cast<int>(cycle_buffer_.size()), end_t);
-        cycle_buffer_.clear();
-        gate_->reset();
+        hand.pending_commit.reset();
+        matcher.reset();
+        reportCycleEnded(hand.slot, CG_CYCLE_END_PHASE2_DISCARD,
+                         static_cast<int>(hand.cycle_buffer.size()), end_t);
+        hand.cycle_buffer.clear();
+        hand.gate->reset();
         break;
 
     case PrefixMatcher::Action::Kind::idle_commit:
-        cancelPendingCommit();
-        scheduleCommitOrDefer(action.candidate_set, now);
+        hand.pending_commit.reset();
+        scheduleCommitOrDefer(hand, action.candidate_set, now);
         break;
     }
 }
 
 void HandGestureRecognizing::scheduleCommitOrDefer(
-        std::set<std::string> candidate_set, double now) {
-    double elapsed_ms = (now - gate_open_time_) * 1000.0;
+        Hand& hand, std::set<std::string> candidate_set, double now) {
+    double elapsed_ms = (now - hand.gate_open_time) * 1000.0;
     double remaining  = 0.0;
     if (config_.holds.has_value()) {
         remaining = config_.holds->t_min_buffer_ms - elapsed_ms;
@@ -385,25 +437,27 @@ void HandGestureRecognizing::scheduleCommitOrDefer(
 
     if (remaining <= 0.0) {
         // `now` is the representative frame's time; the event happens on this shot.
-        triggerPhase3Commit(candidate_set, CG_COMMIT_IMMEDIATE, last_shot_time_);
+        triggerPhase3Commit(hand, candidate_set, CG_COMMIT_IMMEDIATE, last_shot_time_);
     } else {
         // Defer: set pending_commit with min_buffer_deadline only; T_commit deadline = 0.
-        double min_buf_dl = gate_open_time_ + (config_.holds->t_min_buffer_ms / 1000.0);
-        pending_commit_ = PendingCommit{candidate_set, now /* commit_dl = now = immediate once buffer satisfied */, min_buf_dl};
+        double min_buf_dl = hand.gate_open_time + (config_.holds->t_min_buffer_ms / 1000.0);
+        hand.pending_commit = PendingCommit{candidate_set, now /* commit_dl = now = immediate once buffer satisfied */, min_buf_dl};
     }
 }
 
-void HandGestureRecognizing::triggerPhase3Commit(const std::set<std::string>& candidate_set,
+void HandGestureRecognizing::triggerPhase3Commit(Hand& hand,
+                                                 const std::set<std::string>& candidate_set,
                                                  cg_commit_gate gate, double now,
                                                  double commit_deadline,
                                                  double min_buffer_deadline) {
-    if (already_committed_) return;
-    already_committed_ = true;
+    if (hand.already_committed) return;
+    hand.already_committed = true;
 
     if (on_decision_event) {
         auto ids = cStrings(candidate_set);
         cg_decision_event ev{};
         ev.kind                = CG_EVENT_COMMIT_FIRED;
+        ev.slot                = hand.slot;
         ev.reason              = gate;
         ev.timestamp           = now;
         ev.candidate_ids       = ids.data();
@@ -413,17 +467,18 @@ void HandGestureRecognizing::triggerPhase3Commit(const std::set<std::string>& ca
         reportEvent(ev);
     }
 
-    auto buffer = cycle_buffer_;
-    if (prefix_matcher_) prefix_matcher_->reset();
-    cycle_buffer_.clear();
-    if (gate_->state() == MotionGateState::open) {
-        reportCycleEnded(CG_CYCLE_END_COMMITTED, static_cast<int>(buffer.size()), now);
+    auto buffer = hand.cycle_buffer;
+    if (hand.prefix_matcher) hand.prefix_matcher->reset();
+    hand.cycle_buffer.clear();
+    if (hand.gate->state() == MotionGateState::open) {
+        reportCycleEnded(hand.slot, CG_CYCLE_END_COMMITTED, static_cast<int>(buffer.size()), now);
     }
-    gate_->reset();
+    hand.gate->reset();
 
     if (buffer.empty() || !model_ || !model_->isLoaded()) {
         cg_decision_event skip{};
         skip.kind         = CG_EVENT_CYCLE_SKIPPED;
+        skip.slot         = hand.slot;
         skip.reason       = buffer.empty() ? CG_CYCLE_SKIP_EMPTY_BUFFER : CG_CYCLE_SKIP_NO_MODEL;
         skip.timestamp    = now;
         skip.buffer_count = static_cast<int>(buffer.size());
@@ -433,9 +488,9 @@ void HandGestureRecognizing::triggerPhase3Commit(const std::set<std::string>& ca
 
     cg_handfilm_ref film = makeFilm(buffer);
     if (bypass_phase2) {
-        recognizeUnrestricted(film, now);
+        recognizeUnrestricted(hand.slot, film, now);
     } else {
-        recognizeRestricted(film, candidate_set, now);
+        recognizeRestricted(hand.slot, film, candidate_set, now);
     }
     cg_handfilm_destroy(film);
 }
@@ -445,7 +500,7 @@ void HandGestureRecognizing::triggerPhase3Commit(const std::set<std::string>& ca
 // ---------------------------------------------------------------------------
 
 void HandGestureRecognizing::recognizeRestricted(
-        cg_handfilm_ref film, const std::set<std::string>& candidates, double now) {
+        int slot, cg_handfilm_ref film, const std::set<std::string>& candidates, double now) {
     if (!model_) return;
 
     float tau = config_.confidence_threshold;
@@ -464,6 +519,7 @@ void HandGestureRecognizing::recognizeRestricted(
 
     cg_decision_event ev{};
     ev.kind           = CG_EVENT_PHASE3_PREDICTION;
+    ev.slot           = slot;
     ev.timestamp      = now;
     ev.buffer_count   = static_cast<int>(cg_handfilm_shot_count(film));
     ev.restricted     = 1;
@@ -475,10 +531,10 @@ void HandGestureRecognizing::recognizeRestricted(
     ev.n_candidates  = static_cast<int>(c_ids.size());
     reportEvent(ev);
 
-    if (ok) emitGesture(film, pred, static_cast<int>(candidates.size()));
+    if (ok) emitGesture(slot, film, pred, static_cast<int>(candidates.size()));
 }
 
-void HandGestureRecognizing::recognizeUnrestricted(cg_handfilm_ref film, double now) {
+void HandGestureRecognizing::recognizeUnrestricted(int slot, cg_handfilm_ref film, double now) {
     if (!model_) return;
     // Threshold 0 for the same reason as in recognizeRestricted.
     cg_gesture_prediction pred{};
@@ -487,6 +543,7 @@ void HandGestureRecognizing::recognizeUnrestricted(cg_handfilm_ref film, double 
 
     cg_decision_event ev{};
     ev.kind           = CG_EVENT_PHASE3_PREDICTION;
+    ev.slot           = slot;
     ev.timestamp      = now;
     ev.buffer_count   = static_cast<int>(cg_handfilm_shot_count(film));
     ev.restricted     = 0;
@@ -496,14 +553,14 @@ void HandGestureRecognizing::recognizeUnrestricted(cg_handfilm_ref film, double 
     ev.confidence     = found ? pred.confidence : 0.0f;
     reportEvent(ev);
 
-    if (ok) emitGesture(film, pred, -1);
+    if (ok) emitGesture(slot, film, pred, -1);
 }
 
-void HandGestureRecognizing::emitGesture(cg_handfilm_ref film,
+void HandGestureRecognizing::emitGesture(int slot, cg_handfilm_ref film,
                                           const cg_gesture_prediction& pred,
                                           int candidate_set_size) {
     if (!on_gesture) return;
-    DetectedGestureInfo info{pred, film, candidate_set_size};
+    DetectedGestureInfo info{pred, film, candidate_set_size, slot};
     on_gesture(info);
 }
 
@@ -511,9 +568,9 @@ void HandGestureRecognizing::emitGesture(cg_handfilm_ref film,
 // Private — utilities
 // ---------------------------------------------------------------------------
 
-void HandGestureRecognizing::reportGateUpdate() {
+void HandGestureRecognizing::reportGateUpdate(const Hand& hand) {
     if (on_gate_update) {
-        on_gate_update(gate_->state(), gate_->bufferCount());
+        on_gate_update(hand.slot, hand.gate->state(), hand.gate->bufferCount());
     }
 }
 
@@ -524,10 +581,6 @@ cg_handfilm_ref HandGestureRecognizing::makeFilm(const std::vector<cg_handshot>&
         cg_handfilm_add_shot(film, &shot);
     }
     return film;
-}
-
-void HandGestureRecognizing::cancelPendingCommit() {
-    pending_commit_.reset();
 }
 
 bool HandGestureRecognizing::poseAvailable() const {
@@ -550,14 +603,27 @@ const CgPoseManifest* HandGestureRecognizing::poseManifest() const {
 // Private — telemetry
 // ---------------------------------------------------------------------------
 
-void HandGestureRecognizing::reportFrameTelemetry(const cg_handshot& shot) {
+void HandGestureRecognizing::reportFrameTelemetry(const cg_handshot& shot, int slot) {
     if (!on_frame_telemetry) return;
 
     cg_frame_telemetry row{};
     row.timestamp    = shot.timestamp;
-    if (pending_commit_) {
-        row.commit_deadline     = pending_commit_->commit_deadline;
-        row.min_buffer_deadline = pending_commit_->min_buffer_deadline;
+    row.slot         = static_cast<int8_t>(slot);
+    if (slot >= 0) {
+        const Hand& hand = hands_[slot];
+        if (hand.pending_commit) {
+            row.commit_deadline     = hand.pending_commit->commit_deadline;
+            row.min_buffer_deadline = hand.pending_commit->min_buffer_deadline;
+        }
+        row.buffer_count = hand.gate->bufferCount();
+        row.gate_open    = hand.gate->state() == MotionGateState::open ? 1 : 0;
+    } else {
+        // An absent shot belongs to no hand: report the open gate, if any.
+        for (const auto& hand : hands_) {
+            if (hand.gate->state() != MotionGateState::open) continue;
+            row.gate_open    = 1;
+            row.buffer_count = std::max(row.buffer_count, hand.gate->bufferCount());
+        }
     }
     row.raw_energy            = frame_.raw_energy;
     row.raw_energy_valid      = frame_.raw_energy_valid ? 1 : 0;
@@ -568,11 +634,9 @@ void HandGestureRecognizing::reportFrameTelemetry(const cg_handshot& shot) {
         row.hold_run_ms     = static_cast<float>(frame_.hold_run_ms);
     }
     row.track_index  = -1;
-    row.buffer_count = gate_->bufferCount();
     row.handedness   = static_cast<uint8_t>(shot.handedness);
     row.is_absent    = shot.is_absent ? 1 : 0;
     row.gate_enabled = config_.gate_enabled ? 1 : 0;
-    row.gate_open    = gate_->state() == MotionGateState::open ? 1 : 0;
     on_frame_telemetry(row);
 }
 
@@ -580,11 +644,12 @@ void HandGestureRecognizing::reportEvent(const cg_decision_event& ev) {
     if (on_decision_event) on_decision_event(ev);
 }
 
-void HandGestureRecognizing::reportCycleEnded(cg_cycle_end_reason reason,
+void HandGestureRecognizing::reportCycleEnded(int slot, cg_cycle_end_reason reason,
                                               int buffer_count, double now) {
     if (!on_decision_event) return;
     cg_decision_event ev{};
     ev.kind         = CG_EVENT_CYCLE_ENDED;
+    ev.slot         = slot;
     ev.reason       = reason;
     ev.timestamp    = now;
     ev.buffer_count = buffer_count;

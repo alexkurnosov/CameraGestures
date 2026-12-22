@@ -4,9 +4,11 @@
 
 /* Internal C++ class backing cg_hands_recognizer_ref.
  *
- * Manages a rolling HandFilm buffer: real shots anchor the start time and
- * open the film; absent shots are only appended after the first real shot
- * (mirrors iOS V1 HandsRecognizing.currentHandfilm logic exactly).
+ * Manages a rolling HandFilm buffer that follows one hand: the first real
+ * shot anchors the start time and picks the hand; frames without that hand
+ * add absent shots; once that hand is lost the next hand that appears takes
+ * over. Absent shots are only appended after the first real shot (as in the
+ * iOS V1 HandsRecognizing.currentHandfilm logic).
  */
 class HandsRecognizer {
 public:
@@ -15,8 +17,7 @@ public:
 
     void setCallback(cg_handshot_callback cb, void* userdata);
 
-    /* Push a landmark result. Fires callback unless absent with no prior real frame. */
-    void pushHandshot(const cg_handshot& shot);
+    void pushFrame(const cg_handshot* shots, const int* slots, int n, double timestamp);
 
     /* Snapshot the film, reset buffer, return heap-allocated ref (caller destroys). */
     cg_handfilm_ref harvest();
@@ -28,6 +29,9 @@ private:
     cg_handshot_callback callback_  = nullptr;
     void*                userdata_  = nullptr;
     cg_handfilm_ref      film_      = nullptr;
-    bool                 has_frames_ = false;
+    int                  followed_slot_ = -1; // -1 = no film in progress
+    double               followed_seen_ = 0.0;
     std::mutex           mutex_;
+
+    void add(const cg_handshot& shot);
 };

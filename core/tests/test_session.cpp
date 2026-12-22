@@ -120,7 +120,7 @@ bool sameBits(const T& a, const T& b) { return std::memcmp(&a, &b, sizeof(T)) ==
     CG_CMP(raw_energy) CG_CMP(smoothed_energy) CG_CMP(hold_run_ms)
     CG_CMP(hold_run_frames) CG_CMP(track_index) CG_CMP(buffer_count)
     CG_CMP(handedness) CG_CMP(is_absent) CG_CMP(gate_enabled) CG_CMP(gate_open)
-    CG_CMP(raw_energy_valid) CG_CMP(smoothed_energy_valid)
+    CG_CMP(raw_energy_valid) CG_CMP(smoothed_energy_valid) CG_CMP(slot)
 #undef CG_CMP
     return ::testing::AssertionSuccess();
 }
@@ -178,7 +178,8 @@ Reference referenceRun(const Feed& feed) {
     }, &ctx);
     for (const auto& s : feed.shots) {
         ctx.track = s.track_index;
-        cg_recognizer_process_shot(rec, &s.shot);
+        // In these feeds a hand stays on one track, so the track is its slot.
+        cg_recognizer_process_shot(rec, &s.shot, s.track_index);
         cg_recognizer_tick_timers(rec, s.shot.timestamp);
     }
     cg_recognizer_destroy(rec);
@@ -199,7 +200,8 @@ bool recordFeed(const std::string& bundle, const Feed& feed, int chunk_records,
     for (const auto& s : feed.shots) {
         if (!ok) break;
         ok = cg_session_recorder_record_shot(r, &s) == 1;
-        cg_recognizer_process_shot(rec, &s.shot);
+        // In these feeds a hand stays on one track, so the track is its slot.
+        cg_recognizer_process_shot(rec, &s.shot, s.track_index);
         cg_recognizer_tick_timers(rec, s.shot.timestamp);
     }
     if (ok && stop) ok = cg_session_recorder_stop(r) == 1;
@@ -314,13 +316,13 @@ TEST(SessionRoundTrip, StopDetachesFromTheRecognizer) {
     const cg_handshot h = handShot(100.0, 0.3f, rng);
     const cg_session_shot s = sessionShot(h, 0, 0.0, false);
     cg_session_recorder_record_shot(r, &s);
-    cg_recognizer_process_shot(rec, &h);
+    cg_recognizer_process_shot(rec, &h, 0);
     ASSERT_EQ(cg_session_recorder_stop(r), 1);
     EXPECT_EQ(cg_session_recorder_is_recording(r), 0);
     cg_session_recorder_destroy(r);
 
     // The recorder is gone; the recognizer must no longer call into it.
-    cg_recognizer_process_shot(rec, &h);
+    cg_recognizer_process_shot(rec, &h, 0);
     cg_recognizer_destroy(rec);
 
     cg_session_reader_ref rd = openOrFail(tmp.bundle());
@@ -1015,7 +1017,8 @@ void recordFeedWithReset(const std::string& bundle, const Feed& feed,
             }
         }
         cg_session_recorder_record_shot(r, &s);
-        cg_recognizer_process_shot(rec, &s.shot);
+        // In these feeds a hand stays on one track, so the track is its slot.
+        cg_recognizer_process_shot(rec, &s.shot, s.track_index);
         cg_recognizer_tick_timers(rec, s.shot.timestamp);
     }
     ASSERT_EQ(cg_session_recorder_stop(r), 1);

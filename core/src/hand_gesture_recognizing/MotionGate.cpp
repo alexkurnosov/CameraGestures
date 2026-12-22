@@ -16,7 +16,8 @@ void MotionGate::reset() {
 MotionGate::Event MotionGate::process(const cg_handshot& shot) {
     const double now = shot.timestamp;
 
-    // Absent frame → immediate close (cycle end if was open).
+    // Absent shot: the recognizer sends one when the hand is lost. Close at
+    // once (cycle end if was open) and forget the previous frame.
     if (shot.is_absent) {
         bool was_open = (state_ == MotionGateState::open);
         std::vector<cg_handshot> captured;
@@ -27,7 +28,7 @@ MotionGate::Event MotionGate::process(const cg_handshot& shot) {
         below_threshold_since_.reset();
         if (was_open) {
             Event ev{Event::Kind::cycle_ended, 0, std::move(captured)};
-            ev.end_reason = Event::EndReason::absent_frame;
+            ev.end_reason = Event::EndReason::hand_lost;
             return ev;
         }
         return {Event::Kind::still_closed};

@@ -120,9 +120,10 @@ typedef struct cg_session_model_files {
  * Not thread-safe: call every function on the queue that drives the
  * recognizer. Per shot, the order is
  *     cg_session_recorder_record_shot(rec, &s);
- *     cg_recognizer_process_shot(recognizer, &s.shot);
+ *     cg_recognizer_process_shot(recognizer, &s.shot, slot);
  * so the telemetry row and events the shot produces are attributed to its
- * track.
+ * track. The slot is not recorded with the shot: a replay gets it again from
+ * the hand tracker, and the telemetry row and events carry it.
  * ---------------------------------------------------------------------- */
 
 typedef struct cg_session_recorder_s* cg_session_recorder_ref;
@@ -292,7 +293,10 @@ const char* cg_session_reader_event_json(cg_session_reader_ref reader, size_t i)
  *
  * The replay builds a recognizer with the session's recorded config and
  * Phase-2 bypass, loads its own copy of the models, and feeds every shot in
- * the recorded order (the order of the telemetry rows). Timers tick the way
+ * the recorded order (the order of the telemetry rows). Consecutive rows with
+ * one timestamp are one camera frame: its present shots go to a hand tracker
+ * together for their slots, as the binding does live, and absent shots are
+ * fed with slot -1. Timers tick the way
  * the replay rig ticks them:
  *   - after each shot, at that shot's timestamp;
  *   - at each recorded binding "gate_reset" event, at the event's time, and
@@ -309,7 +313,8 @@ const char* cg_session_reader_event_json(cg_session_reader_ref reader, size_t i)
  *
  * Divergence: replayed row i is compared with recorded row i, field by field
  * and exactly. Core events are compared as JSON objects, every member except
- * "t", in order, per unit: a run of consecutive rows with the same timestamp
+ * "t" (and "slot" when the recording has none: sessions from before hand
+ * slots), in order, per unit: a run of consecutive rows with the same timestamp
  * and track (on a device almost always one row; corpus films repeat frame
  * times). An event belongs to a row as follows:
  *   - made by a shot: that shot's row, found in the recording by timestamp

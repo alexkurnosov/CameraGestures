@@ -10,7 +10,8 @@ class CameraViewModel: ObservableObject {
     @Published var isRecognitionActive = false
     @Published var currentGesture: DetectedGesture?
     @Published var recentGestures: [DetectedGesture] = []
-    @Published var recognitionHandPoints: [Point3D] = []
+    /// Landmarks of each hand in the latest frame.
+    @Published var recognitionHandPoints: [[Point3D]] = []
     @Published var stats = GestureRecognizingStats()
     /// Landmark-path cadence, polled once a second while recognition runs.
     /// Surfaced only behind the debug switch; see `CameraView.frameCadencePanel`.
@@ -70,7 +71,7 @@ class CameraViewModel: ObservableObject {
 
     // MARK: - Computed Properties
 
-    var displayPoints: [Point3D] {
+    var displayPoints: [[Point3D]] {
         seriesCoordinator.isRunning
             ? seriesCoordinator.handTrackingPoints
             : recognitionHandPoints
@@ -319,8 +320,8 @@ class CameraViewModel: ObservableObject {
 
         gestureRecognizer.handTrackingUpdate
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] handshot in
-                self?.recognitionHandPoints = handshot.landmarks
+            .sink { [weak self] hands in
+                self?.recognitionHandPoints = hands.map { $0.shot.landmarks }
             }
             .store(in: &cancellables)
 

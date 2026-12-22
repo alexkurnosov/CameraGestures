@@ -142,19 +142,23 @@ public struct DetectedGesture {
     public let detectionTimestamp:  TimeInterval
     public let processingLatency:   TimeInterval
     public let candidateSetSize:    Int?
+    /// The slot of the hand that made the gesture.
+    public let slot:                Int
 
     public init(prediction:         GesturePrediction,
                 handfilm:           HandFilm,
                 handedness:         LeftOrRight,
                 detectionTimestamp: TimeInterval = Date().timeIntervalSince1970,
                 processingLatency:  TimeInterval = 0,
-                candidateSetSize:   Int?         = nil) {
+                candidateSetSize:   Int?         = nil,
+                slot:               Int          = 0) {
         self.prediction         = prediction
         self.handfilm           = handfilm
         self.handedness         = handedness
         self.detectionTimestamp = detectionTimestamp
         self.processingLatency  = processingLatency
         self.candidateSetSize   = candidateSetSize
+        self.slot               = slot
     }
 }
 
@@ -182,6 +186,8 @@ public struct GestureRecognizingStats {
 }
 
 public struct HoldsTelemetry: Equatable {
+    /// The slot of the hand that made the hold.
+    public let slot:                Int
     public let lastPoseId:          Int?
     public let lastPoseLabel:       String?
     public let lastPoseConfidence:  Float?
@@ -191,7 +197,8 @@ public struct HoldsTelemetry: Equatable {
     public let repShot:             HandShot?
     public let normalizedCoords:    [Float]?
 
-    public init(lastPoseId:         Int?    = nil,
+    public init(slot:               Int     = 0,
+                lastPoseId:         Int?    = nil,
                 lastPoseLabel:      String? = nil,
                 lastPoseConfidence: Float?  = nil,
                 lastPoseKind:       String? = nil,
@@ -199,6 +206,7 @@ public struct HoldsTelemetry: Equatable {
                 matchedGesture:     String? = nil,
                 repShot:            HandShot? = nil,
                 normalizedCoords:   [Float]?  = nil) {
+        self.slot               = slot
         self.lastPoseId         = lastPoseId
         self.lastPoseLabel      = lastPoseLabel
         self.lastPoseConfidence = lastPoseConfidence
@@ -230,9 +238,11 @@ public enum HandGestureRecognizingError: Error {
 // --------------------------------------------------------------------------
 
 public typealias GestureDetectionCallback    = (DetectedGesture) -> Void
-public typealias HandTrackingUpdateCallback  = (HandShot) -> Void
+/// The tracked hands of one camera frame; empty when no hand is in view.
+public typealias HandTrackingUpdateCallback  = ([TrackedHand]) -> Void
 public typealias StatusChangeCallback        = (GestureRecognizingStatus) -> Void
-public typealias MotionGateUpdateCallback    = (MotionGateState, Int) -> Void
+/// (slot, gate state, buffer count) of one hand.
+public typealias MotionGateUpdateCallback    = (Int, MotionGateState, Int) -> Void
 public typealias HoldsModeTelemetryCallback  = (HoldsTelemetry) -> Void
 
 // --------------------------------------------------------------------------
@@ -248,7 +258,8 @@ public class HandGestureRecognizing {
     public var statusChangeCallback:        StatusChangeCallback?
     public var motionGateUpdateCallback:    MotionGateUpdateCallback?
     public var holdsModeTelemetryCallback:  HoldsModeTelemetryCallback?
-    public var handshotCallback:            HandShotCallback?
+    /// Every camera frame, on MediaPipe's result queue.
+    public var handFrameCallback:           HandFrameCallback?
     public var handfilmCallback:            HandFilmCallback?
     #if CG_SESSION_CAPTURE
     /// Called on the main thread when a session ends on its own (low disk
@@ -593,22 +604,23 @@ public class HandGestureRecognizing {
 
         // Gesture callback
         let selfPtr = Unmanaged.passRetained(self)
-        cg_recognizer_set_gesture_callback(ref, { ctx, predPtr, film, candidateSize in
+        cg_recognizer_set_gesture_callback(ref, { ctx, predPtr, film, candidateSize, slot in
             guard let ctx, let predPtr else { return }
             let hgr = Unmanaged<HandGestureRecognizing>.fromOpaque(ctx).takeUnretainedValue()
-            hgr.handleGestureDetected(predPtr: predPtr, film: film, candidateSetSize: Int(candidateSize))
+            hgr.handleGestureDetected(predPtr: predPtr, film: film,
+                                      candidateSetSize: Int(candidateSize), slot: Int(slot))
         }, selfPtr.toOpaque())
 
         // Gate update callback
-        cg_recognizer_set_gate_update_callback(ref, { ctx, gateOpen, count in
+        cg_recognizer_set_gate_update_callback(ref, { ctx, slot, gateOpen, count in
             guard let ctx else { return }
             let hgr = Unmanaged<HandGestureRecognizing>.fromOpaque(ctx).takeUnretainedValue()
             let state: MotionGateState = gateOpen != 0 ? .open : .closed
-            DispatchQueue.main.async { hgr.motionGateUpdateCallback?(state, Int(count)) }
+            DispatchQueue.main.async { hgr.motionGateUpdateCallback?(Int(slot), state, Int(count)) }
         }, selfPtr.toOpaque())
 
         // Holds telemetry callback
-        cg_recognizer_set_holds_telemetry_callback(ref, { ctx, poseId, conf, seqPtr, seqLen, matchedPtr, repShotPtr, normCoordsPtr, normCoordsLen in
+        cg_recognizer_set_holds_telemetry_callback(ref, { ctx, slot, poseId, conf, seqPtr, seqLen, matchedPtr, repShotPtr, normCoordsPtr, normCoordsLen in
             guard let ctx else { return }
             let hgr = Unmanaged<HandGestureRecognizing>.fromOpaque(ctx).takeUnretainedValue()
             var seq: [Int] = []
@@ -619,6 +631,7 @@ public class HandGestureRecognizing {
                 (0..<Int(normCoordsLen)).map { ptr[$0] }
             }
             let telemetry = HoldsTelemetry(
+                slot:               Int(slot),
                 lastPoseId:         Int(poseId),
                 lastPoseLabel:      nil,
                 lastPoseConfidence: conf,
@@ -639,49 +652,48 @@ public class HandGestureRecognizing {
     // MARK: - Private: camera callbacks
 
     private func setupHandsRecognizingCallbacks() {
-        #if CG_SESSION_CAPTURE
-        handsRecognizer.sessionShotCallback = { [weak self] shot, handIndex, pts in
-            self?.handleHandshot(shot, handIndex: handIndex, pts: pts)
+        handsRecognizer.handFrameCallback = { [weak self] frame in
+            self?.handleFrame(frame)
+            self?.handFrameCallback?(frame)
         }
-        handsRecognizer.handshotCallback = { [weak self] shot in
-            self?.handshotCallback?(shot)
-        }
-        #else
-        handsRecognizer.handshotCallback = { [weak self] shot in
-            self?.handleHandshot(shot, handIndex: -1, pts: nil)
-            self?.handshotCallback?(shot)
-        }
-        #endif
         handsRecognizer.handfilmCallback = { [weak self] film in
             self?.handfilmCallback?(film)
             // In gate mode, recognition fires from the C++ pipeline — not from handfilms.
         }
     }
 
-    private func handleHandshot(_ shot: HandShot, handIndex: Int32, pts: Double?) {
+    /// Feeds every hand of the frame to the recognizer with its slot, or one
+    /// absent shot when no hand is in view.
+    private func handleFrame(_ frame: HandFrame) {
         pipelineQueue.async { [weak self] in
             guard let self else { return }
-            self.recentHandshots.append(shot)
-            if self.recentHandshots.count > self.config.gestureBufferSize {
-                self.recentHandshots.removeFirst()
+            let shots: [(shot: HandShot, slot: Int32, track: Int32)] = frame.hands.isEmpty
+                ? [(HandShot.absent(timestamp: frame.timestamp), -1, -1)]
+                : frame.hands.map { ($0.shot, Int32($0.slot), Int32($0.mediaPipeIndex)) }
+            for entry in shots {
+                self.recentHandshots.append(entry.shot)
+                if self.recentHandshots.count > self.config.gestureBufferSize {
+                    self.recentHandshots.removeFirst()
+                }
             }
-            DispatchQueue.main.async { self.handTrackingUpdateCallback?(shot) }
+            DispatchQueue.main.async { self.handTrackingUpdateCallback?(frame.hands) }
 
             guard let ref = self.recognizerRef else { return }
-            var c = shot.toCHandshot()
-            #if CG_SESSION_CAPTURE
-            if let recorder = self.sessionRecorderRef {
-                self.recordVideoNotes(self.handsRecognizer.takeSessionVideoNotes(), to: recorder)
-                // Before process_shot, so the row and events the shot produces
-                // are attributed to its track.
-                var recorded = cg_session_shot(shot: c, pts: pts ?? 0,
-                                               track_index: handIndex,
-                                               has_pts: pts == nil ? 0 : 1)
-                cg_session_recorder_record_shot(recorder, &recorded)
-                self.endSessionCaptureIfNeeded(recorder, at: shot.timestamp)
+            for entry in shots {
+                var c = entry.shot.toCHandshot()
+                #if CG_SESSION_CAPTURE
+                if let recorder = self.sessionRecorderRef {
+                    self.recordVideoNotes(self.handsRecognizer.takeSessionVideoNotes(), to: recorder)
+                    // Before process_shot, so the row and events the shot produces
+                    // are attributed to its track.
+                    var recorded = cg_session_shot(shot: c, pts: frame.pts,
+                                                   track_index: entry.track, has_pts: 1)
+                    cg_session_recorder_record_shot(recorder, &recorded)
+                    self.endSessionCaptureIfNeeded(recorder, at: entry.shot.timestamp)
+                }
+                #endif
+                cg_recognizer_process_shot(ref, &c, entry.slot)
             }
-            #endif
-            cg_recognizer_process_shot(ref, &c)
         }
     }
 
@@ -689,7 +701,8 @@ public class HandGestureRecognizing {
 
     private func handleGestureDetected(predPtr: UnsafePointer<cg_gesture_prediction>,
                                         film: cg_handfilm_ref?,
-                                        candidateSetSize: Int) {
+                                        candidateSetSize: Int,
+                                        slot: Int) {
         // Called on pipelineQueue from the C++ callback.
         let t0 = handsRecognizer.now()
         let pred = GesturePrediction(fromCStruct: predPtr.pointee)
@@ -702,7 +715,8 @@ public class HandGestureRecognizing {
             handedness:         handedness,
             detectionTimestamp: now,
             processingLatency:  now - t0,
-            candidateSetSize:   candidateSetSize >= 0 ? candidateSetSize : nil)
+            candidateSetSize:   candidateSetSize >= 0 ? candidateSetSize : nil,
+            slot:               slot)
 
         let cooldownSec = (config.motionGateConfig?.cooldownMs ?? 1000) / 1000.0
         Task { @MainActor [weak self] in
@@ -715,7 +729,8 @@ public class HandGestureRecognizing {
     @MainActor
     private func emitOrQueueGated(_ gesture: DetectedGesture, cooldown duration: TimeInterval) {
         let now = handsRecognizer.now()
-        switch cooldown.submit(gesture, now: now, cooldown: duration) {
+        switch cooldown.submit(gesture, id: gesture.prediction.gestureId, slot: gesture.slot,
+                               now: now, cooldown: duration) {
         case .emit:
             processDetectedGesture(gesture)
             scheduleCooldownExpiry(after: duration, gesture: gesture)
@@ -730,6 +745,14 @@ public class HandGestureRecognizing {
                     "replaced_by": gesture.prediction.gestureId,
                 ])
             }
+        case .dropped:
+            recordSessionEvent("gesture_suppressed", [
+                "gesture_id":  gesture.prediction.gestureId,
+                "confidence":  Double(gesture.prediction.confidence),
+                "detected_at": gesture.detectionTimestamp,
+                "slot":        gesture.slot,
+                "reason":      "same_gesture_other_hand",
+            ])
         }
     }
 

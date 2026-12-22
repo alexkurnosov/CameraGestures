@@ -30,7 +30,7 @@ class TrainingSeriesCoordinator: ObservableObject {
     @Published var phase: Phase = .idle
     @Published var capturedCount: Int = 0
     @Published var failedCount: Int = 0
-    @Published var handTrackingPoints: [Point3D] = []
+    @Published var handTrackingPoints: [[Point3D]] = []
     /// `true` during the recording phase when the most recent frame had no hand.
     @Published var isHandAbsent: Bool = false
 
@@ -62,10 +62,10 @@ class TrainingSeriesCoordinator: ObservableObject {
         capturedCount = 0
         failedCount = 0
 
-        recognizer.handshotCallback = { [weak self] handshot in
+        recognizer.handFrameCallback = { [weak self] frame in
             DispatchQueue.main.async {
-                self?.handTrackingPoints = handshot.landmarks
-                self?.isHandAbsent = handshot.isAbsent
+                self?.handTrackingPoints = frame.hands.map { $0.shot.landmarks }
+                self?.isHandAbsent = frame.hands.isEmpty
             }
         }
 
@@ -75,7 +75,7 @@ class TrainingSeriesCoordinator: ObservableObject {
     func stop() {
         seriesTask?.cancel()
         seriesTask = nil
-        gestureRecognizer?.handshotCallback = nil
+        gestureRecognizer?.handFrameCallback = nil
         gestureRecognizer?.handfilmCallback = nil
         gestureRecognizer = nil
         phase = .idle

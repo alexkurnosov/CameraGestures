@@ -155,7 +155,7 @@ void encodeTelemetry(uint8_t out[kTelemetryRecordSize], const cg_frame_telemetry
     putU8(out + 51, r.gate_open);
     putU8(out + 52, r.raw_energy_valid);
     putU8(out + 53, r.smoothed_energy_valid);
-    putU8(out + 54, 0);
+    putU8(out + 54, static_cast<uint8_t>(r.slot));
     putU8(out + 55, 0);
 }
 
@@ -176,6 +176,7 @@ void decodeTelemetry(const uint8_t in[kTelemetryRecordSize], cg_frame_telemetry*
     r->gate_open             = in[51];
     r->raw_energy_valid      = in[52];
     r->smoothed_energy_valid = in[53];
+    r->slot                  = static_cast<int8_t>(in[54]);
 }
 
 std::string joinPath(const std::string& a, const std::string& b) {

@@ -1,6 +1,7 @@
 #include "CameraGestures/CameraGestures.h"
 #include "CameraGestures/HandGestureRecognizing.h"
 #include "hand_gesture_recognizing/HandGestureRecognizing.hpp"
+#include "hand_gesture_recognizing/HandTracker.hpp"
 #include "gesture_model/GestureModel.hpp"
 #include <cstring>
 #include <vector>
@@ -73,21 +74,21 @@ struct cg_recognizer_s {
         recognizer.on_gesture = [this](const DetectedGestureInfo& info) {
             if (gesture_cb) {
                 gesture_cb(gesture_ctx, &info.prediction, info.film,
-                           info.candidate_set_size);
+                           info.candidate_set_size, info.slot);
             }
         };
-        recognizer.on_gate_update = [this](MotionGateState state, int count) {
+        recognizer.on_gate_update = [this](int slot, MotionGateState state, int count) {
             if (gate_cb) {
-                gate_cb(gate_ctx, state == MotionGateState::open ? 1 : 0, count);
+                gate_cb(gate_ctx, slot, state == MotionGateState::open ? 1 : 0, count);
             }
         };
-        recognizer.on_holds_telemetry = [this](int pose_id, float conf,
+        recognizer.on_holds_telemetry = [this](int slot, int pose_id, float conf,
                                                const std::vector<int>& seq,
                                                const std::string& matched,
                                                const cg_handshot* rep_shot,
                                                const std::vector<float>& norm_coords) {
             if (holds_cb) {
-                holds_cb(holds_ctx, pose_id, conf,
+                holds_cb(holds_ctx, slot, pose_id, conf,
                          seq.data(), static_cast<int>(seq.size()),
                          matched.c_str(),
                          rep_shot,
@@ -229,7 +230,7 @@ const char* cg_decision_event_reason_name(int kind, int reason) {
     switch (kind) {
     case CG_EVENT_CYCLE_ENDED:
         switch (reason) {
-        case CG_CYCLE_END_ABSENT_FRAME:   return "absent_frame";
+        case CG_CYCLE_END_HAND_LOST:      return "hand_lost";
         case CG_CYCLE_END_LOW_ENERGY:     return "low_energy";
         case CG_CYCLE_END_BUFFER_CAP:     return "buffer_cap";
         case CG_CYCLE_END_PHASE2_DISCARD: return "phase2_discard";
@@ -276,9 +277,10 @@ const char* cg_decision_event_reason_name(int kind, int reason) {
 // ---------------------------------------------------------------------------
 
 void cg_recognizer_process_shot(cg_recognizer_ref recognizer,
-                                 const cg_handshot* shot) {
+                                 const cg_handshot* shot,
+                                 int slot) {
     if (!recognizer || !shot) return;
-    recognizer->recognizer.processShot(*shot);
+    recognizer->recognizer.processShot(*shot, slot);
 }
 
 int cg_recognizer_tick_timers(cg_recognizer_ref recognizer, double now) {
@@ -319,6 +321,32 @@ int cg_recognizer_get_config(cg_recognizer_ref recognizer, cg_recognizer_config*
 int cg_recognizer_get_bypass_phase2(cg_recognizer_ref recognizer) {
     if (!recognizer) return 0;
     return recognizer->recognizer.bypass_phase2 ? 1 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Hand tracker
+// ---------------------------------------------------------------------------
+
+struct cg_hand_tracker_s {
+    HandTracker impl;
+};
+
+cg_hand_tracker_ref cg_hand_tracker_create(void) {
+    return new(std::nothrow) cg_hand_tracker_s{};
+}
+
+void cg_hand_tracker_destroy(cg_hand_tracker_ref tracker) {
+    delete tracker;
+}
+
+void cg_hand_tracker_assign(cg_hand_tracker_ref tracker, const cg_handshot* shots, int n,
+                            int* slots_out) {
+    if (!tracker || !shots || !slots_out) return;
+    tracker->impl.assign(shots, n, slots_out);
+}
+
+void cg_hand_tracker_reset(cg_hand_tracker_ref tracker) {
+    if (tracker) tracker->impl.reset();
 }
 
 } // extern "C"

@@ -151,6 +151,8 @@ struct Sink {
     std::vector<std::vector<json>> units;
     int                            track   = CG_SESSION_ABSENT_TRACK; // last fed shot's
     bool                           in_shot = false;
+    // Sessions recorded before hand slots have no "slot" in their events.
+    bool                           compare_slot = true;
 };
 
 void onRow(void* ctx, const cg_frame_telemetry* row) {
@@ -165,7 +167,9 @@ void onEvent(void* ctx, const cg_decision_event* event) {
     std::string line = decisionEventLine(*event, s->track);
     const size_t rows = s->out->rows.size();
     const size_t row  = s->in_shot ? rows : (rows > 0 ? rows - 1 : 0);
-    s->units[(*s->unit_of)[std::min(row, s->unit_of->size() - 1)]].push_back(comparable(line));
+    json j = comparable(line);
+    if (!s->compare_slot) j.erase("slot");
+    s->units[(*s->unit_of)[std::min(row, s->unit_of->size() - 1)]].push_back(std::move(j));
     s->out->events.push_back(std::move(line));
 }
 
@@ -176,7 +180,8 @@ struct BindingReset { double t; };
 std::vector<std::vector<json>> placeRecordedEvents(cg_session_reader_ref reader,
                                                    const std::vector<cg_frame_telemetry>& rows,
                                                    const std::vector<size_t>& unit_of,
-                                                   std::vector<BindingReset>* resets) {
+                                                   std::vector<BindingReset>* resets,
+                                                   bool* has_slot) {
     const size_t n = rows.size();
     std::vector<std::vector<json>> units(n > 0 ? unit_of.back() + 1 : 0);
 
@@ -206,6 +211,7 @@ std::vector<std::vector<json>> placeRecordedEvents(cg_session_reader_ref reader,
             continue;
         }
         if (source != "core" || n == 0) continue;
+        if (j.contains("slot")) *has_slot = true;
         const int         track  = j.value("track", CG_SESSION_ABSENT_TRACK);
         const std::string reason = j.value("reason", "");
 
@@ -279,8 +285,9 @@ cg_session_replay_ref cg_session_replay_run(cg_session_reader_ref         reader
 
     const std::vector<size_t> unit_of = unitsOf(recorded);
     std::vector<BindingReset> resets;
+    bool recorded_slots = false;
     std::vector<std::vector<json>> recorded_units =
-        placeRecordedEvents(reader, recorded, unit_of, &resets);
+        placeRecordedEvents(reader, recorded, unit_of, &resets, &recorded_slots);
     if (recorded.empty()) return result.release(); // nothing to replay
 
     cg_recognizer_ref rec = cg_recognizer_create(&cfg, model);
@@ -291,6 +298,7 @@ cg_session_replay_ref cg_session_replay_run(cg_session_reader_ref         reader
     }
     cg_recognizer_set_bypass_phase2(rec, bypass);
     Sink sink{result.get(), &unit_of, std::vector<std::vector<json>>(recorded_units.size())};
+    sink.compare_slot = recorded_slots;
     cg_recognizer_set_frame_telemetry_callback(rec, onRow, &sink);
     cg_recognizer_set_decision_event_callback(rec, onEvent, &sink);
 
@@ -300,8 +308,10 @@ cg_session_replay_ref cg_session_replay_run(cg_session_reader_ref         reader
         cg_recognizer_reset_gate(rec);
     };
 
+    // The recorded shots, one per row, in row order.
+    std::vector<cg_session_shot> shots;
+    shots.reserve(recorded.size());
     std::map<int, size_t> next_shot; // per track
-    size_t fed = 0;
     for (const auto& row : recorded) {
         cg_session_shot s{};
         size_t& idx = next_shot[row.track_index];
@@ -310,17 +320,44 @@ cg_session_replay_ref cg_session_replay_run(cg_session_reader_ref         reader
             cg_recognizer_destroy(rec);
             if (model) cg_gesture_model_destroy(model);
             setError(error_buf, error_buf_len,
-                     "telemetry row " + std::to_string(fed) + " does not match the next shot of track "
-                     + std::to_string(row.track_index));
+                     "telemetry row " + std::to_string(shots.size())
+                     + " does not match the next shot of track " + std::to_string(row.track_index));
             return nullptr;
         }
         ++idx;
-        while (next_reset < resets.size() && resets[next_reset].t <= row.timestamp) {
+        shots.push_back(s);
+    }
+
+    // Slots, as the binding assigns them: the rows of one frame share its
+    // timestamp, and its present hands go to the tracker together.
+    std::vector<int> slots(shots.size(), -1);
+    cg_hand_tracker_ref tracker = cg_hand_tracker_create();
+    for (size_t first = 0; first < shots.size();) {
+        size_t end = first + 1;
+        while (end < shots.size() && sameBits(shots[end].shot.timestamp, shots[first].shot.timestamp)) ++end;
+        std::vector<cg_handshot> hands;
+        std::vector<size_t>      rows_of;
+        for (size_t i = first; i < end; ++i) {
+            if (shots[i].shot.is_absent) continue;
+            hands.push_back(shots[i].shot);
+            rows_of.push_back(i);
+        }
+        std::vector<int> frame_slots(hands.size());
+        cg_hand_tracker_assign(tracker, hands.data(), static_cast<int>(hands.size()), frame_slots.data());
+        for (size_t h = 0; h < hands.size(); ++h) slots[rows_of[h]] = frame_slots[h];
+        first = end;
+    }
+    cg_hand_tracker_destroy(tracker);
+
+    size_t fed = 0;
+    for (size_t i = 0; i < shots.size(); ++i) {
+        const cg_session_shot& s = shots[i];
+        while (next_reset < resets.size() && resets[next_reset].t <= s.shot.timestamp) {
             applyReset(resets[next_reset++].t);
         }
-        sink.track   = row.track_index;
+        sink.track   = recorded[i].track_index;
         sink.in_shot = true;
-        cg_recognizer_process_shot(rec, &s.shot);
+        cg_recognizer_process_shot(rec, &s.shot, slots[i]);
         sink.in_shot = false;
         cg_recognizer_tick_timers(rec, s.shot.timestamp);
         ++fed;

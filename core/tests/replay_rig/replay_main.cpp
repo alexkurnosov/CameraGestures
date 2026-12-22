@@ -19,6 +19,7 @@
 //              <handfilm.json> [<handfilm.json> ...]
 //   replay_rig --replay <bundle.cgsession>
 //              [--model <tflite> --gesture-ids <json>] [--pose-model <tflite> --pose-manifest <json>]
+//   replay_rig --track <bundle.cgsession> [<bundle.cgsession> ...]
 //
 // Output format (JSON Lines):
 //   {"film_path":"...", "gesture_id":"...", "gesture_name":"...",
@@ -62,6 +63,23 @@
 //   A summary goes to stderr. Exit status: 0 = the replay matches, 6 = it
 //   diverges, 7 = the models differ from the recording (divergence is then
 //   expected), 2 = the replay could not run.
+//
+// Every feed gives its hands slots the way the binding does: shots with the
+//   same timestamp are one frame, and its present hands go to the hand tracker
+//   together. A film that repeats a timestamp therefore counts as two hands.
+//
+// --track runs the hand tracker over recorded sessions and prints one JSON line
+//   per session and a "total" line. A frame is the set of shots with one
+//   timestamp. It reports:
+//   - leaves: frames with one hand right after a frame with two. The hand that
+//     stayed is the one of the two nearest to it; index_changed counts the
+//     leaves where its MediaPipe index changed, slot_changed those where its
+//     slot changed;
+//   - steps: the distance a slot's hand moves between its consecutive frames
+//     (mean of the landmarks' x and y), as max, p99 and the count above 0.1,
+//     where a takeover by another hand would show;
+//   - same_label_close: two-hand frames with the same label on both hands and
+//     less than 0.05 between them, where MediaPipe may report one hand twice.
 //
 // Compare two runs with:
 //   diff <(replay_rig --model m.tflite --gesture-ids ids.json films/*.json) \
@@ -139,8 +157,32 @@ struct Args {
     std::string              session_path;
     bool                     pair_tracks    = false;
     std::string              replay_path;
+    bool                     track          = false;
     std::vector<std::string> film_paths;
 };
+
+// Slots for shots in feed order, as the binding assigns them (see above).
+static std::vector<int> assign_slots(const std::vector<cg_handshot>& shots) {
+    std::vector<int> slots(shots.size(), -1);
+    cg_hand_tracker_ref tracker = cg_hand_tracker_create();
+    for (size_t first = 0; first < shots.size();) {
+        size_t end = first + 1;
+        while (end < shots.size() && shots[end].timestamp == shots[first].timestamp) ++end;
+        std::vector<cg_handshot> hands;
+        std::vector<size_t>      at;
+        for (size_t i = first; i < end; ++i) {
+            if (shots[i].is_absent) continue;
+            hands.push_back(shots[i]);
+            at.push_back(i);
+        }
+        std::vector<int> frame_slots(hands.size());
+        cg_hand_tracker_assign(tracker, hands.data(), static_cast<int>(hands.size()), frame_slots.data());
+        for (size_t h = 0; h < hands.size(); ++h) slots[at[h]] = frame_slots[h];
+        first = end;
+    }
+    cg_hand_tracker_destroy(tracker);
+    return slots;
+}
 
 // ---------------------------------------------------------------------------
 // --telemetry output, and forwarding to the --session-out recorder
@@ -165,6 +207,7 @@ static json row_json(const cg_frame_telemetry* r) {
     j["handedness"]       = r->handedness;
     j["is_absent"]        = r->is_absent != 0;
     j["track_index"]      = r->track_index;
+    j["slot"]             = r->slot;
     j["gate_enabled"]     = r->gate_enabled != 0;
     j["gate_open"]        = r->gate_open != 0;
     j["buffer_count"]     = r->buffer_count;
@@ -215,6 +258,7 @@ static void on_decision_event(void* ctx, const cg_decision_event* e) {
     j["event"]     = cg_decision_event_kind_name(e->kind);
     j["reason"]    = cg_decision_event_reason_name(e->kind, e->reason);
     j["t"]         = e->timestamp;
+    j["slot"]      = e->slot;
     switch (e->kind) {
     case CG_EVENT_CYCLE_ENDED:
     case CG_EVENT_CYCLE_SKIPPED:
@@ -465,6 +509,131 @@ static int run_replay(const Args& a) {
     return n_div == 0 ? 0 : 6;
 }
 
+// ---------------------------------------------------------------------------
+// --track
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct TrackStats {
+    size_t frames = 0, two_hand_frames = 0;
+    size_t leaves = 0, index_changed = 0, slot_changed = 0;
+    size_t same_label_close = 0;
+    std::vector<double> steps;
+
+    void add(const TrackStats& o) {
+        frames += o.frames; two_hand_frames += o.two_hand_frames;
+        leaves += o.leaves; index_changed += o.index_changed; slot_changed += o.slot_changed;
+        same_label_close += o.same_label_close;
+        steps.insert(steps.end(), o.steps.begin(), o.steps.end());
+    }
+
+    json toJson() const {
+        std::vector<double> sorted = steps;
+        std::sort(sorted.begin(), sorted.end());
+        const double max = sorted.empty() ? 0.0 : sorted.back();
+        const double p99 = sorted.empty() ? 0.0 : sorted[std::min(sorted.size() - 1, sorted.size() * 99 / 100)];
+        size_t above = 0;
+        for (double d : sorted) above += d > 0.1 ? 1 : 0;
+        return {{"frames", frames}, {"two_hand_frames", two_hand_frames},
+                {"leaves", leaves}, {"index_changed", index_changed}, {"slot_changed", slot_changed},
+                {"steps", {{"count", sorted.size()}, {"max", max}, {"p99", p99}, {"above_0_1", above}}},
+                {"same_label_close", same_label_close}};
+    }
+};
+
+struct FrameHand { double x, y; int index; int slot; cg_handedness label; };
+
+FrameHand frame_hand(const cg_handshot& s, int index, int slot) {
+    double x = 0.0, y = 0.0;
+    for (const auto& p : s.landmarks) { x += p.x; y += p.y; }
+    return {x / 21.0, y / 21.0, index, slot, s.handedness};
+}
+
+bool track_session(const std::string& path, TrackStats* out) {
+    char err[512] = "";
+    cg_session_reader_ref rd = cg_session_reader_open(path.c_str(), err, sizeof(err));
+    if (!rd) {
+        std::cerr << "Cannot open session " << path << ": " << err << "\n";
+        return false;
+    }
+    // Shots in the order they were fed: the order of the telemetry rows.
+    std::vector<cg_frame_telemetry> rows(cg_session_reader_telemetry_count(rd));
+    rows.resize(cg_session_reader_read_telemetry(rd, 0, rows.size(), rows.data()));
+    std::map<int, size_t> next;
+    std::vector<cg_handshot> shots;
+    std::vector<int>         index; // MediaPipe index (the session track)
+    for (const auto& row : rows) {
+        cg_session_shot s{};
+        if (cg_session_reader_read_shots(rd, row.track_index, next[row.track_index]++, 1, &s) != 1) break;
+        shots.push_back(s.shot);
+        index.push_back(s.track_index);
+    }
+    cg_session_reader_close(rd);
+
+    const std::vector<int> slots = assign_slots(shots);
+    TrackStats st;
+    std::vector<FrameHand> prev;
+    std::map<int, std::pair<double, FrameHand>> last_of_slot; // slot -> (time, hand)
+    for (size_t first = 0; first < shots.size();) {
+        size_t end = first + 1;
+        while (end < shots.size() && shots[end].timestamp == shots[first].timestamp) ++end;
+        const double t = shots[first].timestamp;
+        std::vector<FrameHand> hands;
+        for (size_t i = first; i < end; ++i) {
+            if (!shots[i].is_absent && slots[i] >= 0) hands.push_back(frame_hand(shots[i], index[i], slots[i]));
+        }
+        ++st.frames;
+        if (hands.size() == 2) {
+            ++st.two_hand_frames;
+            const double d = std::hypot(hands[0].x - hands[1].x, hands[0].y - hands[1].y);
+            if (hands[0].label == hands[1].label && d < 0.05) ++st.same_label_close;
+        }
+        if (hands.size() == 1 && prev.size() == 2) {
+            const FrameHand& h = hands[0];
+            auto dist = [&](const FrameHand& p) { return std::hypot(p.x - h.x, p.y - h.y); };
+            const FrameHand& stayed = dist(prev[0]) <= dist(prev[1]) ? prev[0] : prev[1];
+            ++st.leaves;
+            if (stayed.index != h.index) ++st.index_changed;
+            if (stayed.slot != h.slot) ++st.slot_changed;
+        }
+        for (const auto& h : hands) {
+            auto it = last_of_slot.find(h.slot);
+            if (it != last_of_slot.end() && t - it->second.first <= 0.2) {
+                st.steps.push_back(std::hypot(h.x - it->second.second.x, h.y - it->second.second.y));
+            }
+            last_of_slot[h.slot] = {t, h};
+        }
+        prev = hands;
+        first = end;
+    }
+    *out = st;
+    return true;
+}
+
+} // namespace
+
+static int run_track(const std::vector<std::string>& paths) {
+    if (paths.empty()) {
+        std::cerr << "Usage: replay_rig --track <bundle.cgsession> [<bundle.cgsession> ...]\n";
+        return 2;
+    }
+    TrackStats total;
+    int status = 0;
+    for (const auto& path : paths) {
+        TrackStats st;
+        if (!track_session(path, &st)) { status = 2; continue; }
+        json j = st.toJson();
+        j["session"] = path;
+        std::cout << j.dump() << "\n";
+        total.add(st);
+    }
+    json j = total.toJson();
+    j["session"] = "total";
+    std::cout << j.dump() << "\n";
+    return status;
+}
+
 static Args parse_args(int argc, char** argv) {
     Args a;
     for (int i = 1; i < argc; ++i) {
@@ -480,6 +649,7 @@ static Args parse_args(int argc, char** argv) {
         else if (arg == "--session-out" && i+1 < argc) { a.session_path = argv[++i]; }
         else if (arg == "--pair-tracks")  { a.pair_tracks = true; }
         else if (arg == "--replay" && i+1 < argc) { a.replay_path = argv[++i]; }
+        else if (arg == "--track")        { a.track = true; }
         else if (arg[0] != '-')           { a.film_paths.push_back(arg); }
         else {
             std::cerr << "Unknown argument: " << arg << "\n";
@@ -491,6 +661,7 @@ static Args parse_args(int argc, char** argv) {
 int main(int argc, char** argv) {
     Args args = parse_args(argc, argv);
     if (!args.replay_path.empty()) return run_replay(args);
+    if (args.track) return run_track(args.film_paths);
 
     // Exactly one class-list source.
     if (args.model_path.empty() || args.film_paths.empty()
@@ -501,7 +672,8 @@ int main(int argc, char** argv) {
             "                  [--holds] [--bypass-phase2] [--telemetry <path>]\n"
             "                  <film.json>...\n"
             "       replay_rig --replay <bundle.cgsession> [--model <tflite> --gesture-ids <json>]\n"
-            "                  [--pose-model <tflite> --pose-manifest <json>]\n";
+            "                  [--pose-model <tflite> --pose-manifest <json>]\n"
+            "       replay_rig --track <bundle.cgsession>...\n";
         return 1;
     }
 
@@ -651,7 +823,8 @@ int main(int argc, char** argv) {
         auto gesture_cb = [](void* ctx,
                               const cg_gesture_prediction* pred,
                               cg_handfilm_ref /*film*/,
-                              int cand_size) {
+                              int cand_size,
+                              int /*slot*/) {
             auto* v = reinterpret_cast<std::vector<Result>*>(ctx);
             v->push_back({pred->gesture_id, pred->gesture_name,
                           pred->confidence, cand_size});
@@ -664,8 +837,13 @@ int main(int argc, char** argv) {
         cg_recognizer_set_gate_enabled(rec, 1);
         sink.film_path = label;
 
+        std::vector<cg_handshot> feed_shots;
+        for (const auto& entry : feed) feed_shots.push_back(entry.first);
+        const std::vector<int> slots = assign_slots(feed_shots);
+
         double last_ts = 0.0;
-        for (const auto& [shot, track] : feed) {
+        for (size_t k = 0; k < feed.size(); ++k) {
+            const auto& [shot, track] = feed[k];
             last_ts = shot.timestamp;
             if (sink.recorder) {
                 cg_session_shot ss{};
@@ -675,7 +853,7 @@ int main(int argc, char** argv) {
                 sink.shots.push_back(ss);
                 sink.track = ss.track_index;
             }
-            cg_recognizer_process_shot(rec, &shot);
+            cg_recognizer_process_shot(rec, &shot, slots[k]);
             // Tick timers at each shot timestamp.
             cg_recognizer_tick_timers(rec, shot.timestamp);
         }

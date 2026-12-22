@@ -41,7 +41,7 @@ constexpr size_t kShotRecordSize = 272;
 //   24 f32 raw_energy  28 f32 smoothed_energy  32 f32 hold_run_ms
 //   36 i32 hold_run_frames  40 i32 track_index  44 i32 buffer_count
 //   48 u8 handedness  49 is_absent  50 gate_enabled  51 gate_open
-//   52 raw_energy_valid  53 smoothed_energy_valid  54..55 reserved
+//   52 raw_energy_valid  53 smoothed_energy_valid  54 i8 slot  55 reserved
 constexpr size_t kTelemetryRecordSize = 56;
 
 constexpr const char* kManifestFile  = "manifest.json";

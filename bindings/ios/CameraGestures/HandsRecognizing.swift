@@ -108,7 +108,24 @@ public struct CameraExposure: Equatable {
     public let maxFrameDuration: Double
 }
 
-public typealias HandShotCallback  = (HandShot) -> Void
+/// A hand of one camera frame, with the slot the hand tracker gave it. A hand
+/// keeps its slot, 0 or 1, while it is tracked.
+public struct TrackedHand: Equatable {
+    public let slot: Int
+    /// MediaPipe's per-frame hand index, which a session records as the track.
+    public let mediaPipeIndex: Int
+    public let shot: HandShot
+}
+
+/// The hands of one camera frame. `hands` is empty when no hand is in view.
+public struct HandFrame {
+    public let timestamp: TimeInterval
+    public let hands: [TrackedHand]
+    /// Capture timestamp of the frame (seconds).
+    let pts: Double
+}
+
+public typealias HandFrameCallback = (HandFrame) -> Void
 public typealias HandFilmCallback  = (HandFilm) -> Void
 
 // MARK: - ShotClock
@@ -161,19 +178,18 @@ public class HandsRecognizing: NSObject {
     private var config: HandsRecognizingConfig
     private var isRunning = false
 
-    // C++ film buffer
+    // C++ film buffer and hand tracker. The tracker is used on MediaPipe's
+    // result queue only and needs no reset: a slot is free again 200 ms after
+    // its hand was last seen, which a camera restart always exceeds.
     private let recognizerRef: cg_hands_recognizer_ref
+    private let trackerRef:    cg_hand_tracker_ref
 
     // Callbacks
-    public var handshotCallback: HandShotCallback?
+    /// Every camera frame, on MediaPipe's result queue.
+    public var handFrameCallback: HandFrameCallback?
     public var handfilmCallback: HandFilmCallback?
 
     #if CG_SESSION_CAPTURE
-    /// Each shot with what a session records beside it: the MediaPipe per-frame
-    /// hand index (CG_SESSION_ABSENT_TRACK for an absent frame) and the camera
-    /// PTS of the frame it came from. Called just before `handshotCallback`.
-    var sessionShotCallback: ((HandShot, Int32, Double?) -> Void)?
-
     // Non-nil while a session records video. Set and read on the camera queue.
     private var sessionVideoWriter: SessionVideoWriter?
     #endif
@@ -202,11 +218,13 @@ public class HandsRecognizing: NSObject {
     public override init() {
         self.config        = .init(detectBothHands: false)
         self.recognizerRef = cg_hands_recognizer_create()
+        self.trackerRef    = cg_hand_tracker_create()
         super.init()
     }
 
     deinit {
         cg_hands_recognizer_destroy(recognizerRef)
+        cg_hand_tracker_destroy(trackerRef)
     }
 
     // MARK: Configuration
@@ -392,22 +410,16 @@ public class HandsRecognizing: NSObject {
     // MARK: Private — MediaPipe result conversion
 
     private func convertMediaPipeResults(_ result: HandLandmarkerResult, timestamp: TimeInterval, framePTS: Double) {
-        if result.landmarks.isEmpty {
-            pushAbsentIfActive(timestamp: timestamp, pts: framePTS)
-            return
-        }
-
+        var shots:   [HandShot] = []
+        var indices: [Int]      = []
         for (handIndex, landmarks) in result.landmarks.enumerated() {
             let pts = landmarks.map { Point3D(x: $0.x, y: $0.y, z: $0.z ?? 0.0) }
 
-            // MediaPipe occasionally returns an all-zero detection instead of an
-            // empty result — treat as absent to avoid corrupting hold detection.
+            // MediaPipe occasionally returns an all-zero detection; it is no
+            // hand, so it is dropped and does not count as one.
             let wrist = pts[0], lm9 = pts[9]
             let dx = lm9.x - wrist.x, dy = lm9.y - wrist.y, dz = lm9.z - wrist.z
-            if dx*dx + dy*dy + dz*dz < 1e-12 {
-                pushAbsentIfActive(timestamp: timestamp, pts: framePTS)
-                continue
-            }
+            if dx*dx + dy*dy + dz*dz < 1e-12 { continue }
 
             let handedness: LeftOrRight
             if handIndex < result.handedness.count,
@@ -417,33 +429,24 @@ public class HandsRecognizing: NSObject {
             } else {
                 handedness = .right
             }
-
-            let shot = HandShot(landmarks: pts, timestamp: timestamp, leftOrRight: handedness)
-            pushHandshot(shot, handIndex: Int32(handIndex), pts: framePTS)
+            shots.append(HandShot(landmarks: pts, timestamp: timestamp, leftOrRight: handedness))
+            indices.append(handIndex)
         }
-    }
 
-    private func pushAbsentIfActive(timestamp: TimeInterval, pts: Double) {
-        let absent = HandShot.absent(timestamp: timestamp)
-        // cg_hands_recognizer silently drops absent shots with no prior real frame
-        let cShot = absent.toCStruct()
-        cg_hands_recognizer_push_handshot(recognizerRef, [cShot])
-        frameRateMonitor.noteShot(timestamp: timestamp, isAbsent: true)
-        deliver(absent, handIndex: -1, pts: pts)
-    }
+        let cShots = shots.map { $0.toCStruct() }
+        var slots  = [Int32](repeating: -1, count: cShots.count)
+        if !cShots.isEmpty {
+            cg_hand_tracker_assign(trackerRef, cShots, Int32(cShots.count), &slots)
+        }
+        cg_hands_recognizer_push_frame(recognizerRef, cShots, slots, Int32(cShots.count), timestamp)
 
-    private func pushHandshot(_ shot: HandShot, handIndex: Int32, pts: Double) {
-        var cShot = shot.toCStruct()
-        cg_hands_recognizer_push_handshot(recognizerRef, &cShot)
-        frameRateMonitor.noteShot(timestamp: shot.timestamp, isAbsent: false)
-        deliver(shot, handIndex: handIndex, pts: pts)
-    }
-
-    private func deliver(_ shot: HandShot, handIndex: Int32, pts: Double) {
-        #if CG_SESSION_CAPTURE
-        sessionShotCallback?(shot, handIndex, pts)
-        #endif
-        handshotCallback?(shot)
+        var hands: [TrackedHand] = []
+        for (i, shot) in shots.enumerated() where slots[i] >= 0 {
+            hands.append(TrackedHand(slot: Int(slots[i]), mediaPipeIndex: indices[i], shot: shot))
+            frameRateMonitor.noteShot(timestamp: timestamp, isAbsent: false)
+        }
+        if hands.isEmpty { frameRateMonitor.noteShot(timestamp: timestamp, isAbsent: true) }
+        handFrameCallback?(HandFrame(timestamp: timestamp, hands: hands, pts: framePTS))
     }
 
     private func noteFrameTimes(timestamp: TimeInterval, pts: Double, ms: Int) {

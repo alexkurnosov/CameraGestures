@@ -62,7 +62,11 @@ cg_recognizer_config cg_recognizer_default_config(void);
 
 /* One row per cg_recognizer_process_shot call, emitted after the shot has been
  * fully processed (gate, Phase 2, any commit it triggered). Fixed-width fields:
- * the row is meant to be written to disk verbatim. */
+ * the row is meant to be written to disk verbatim.
+ *
+ * The deadlines, buffer_count and gate_open are those of the shot's hand. An
+ * absent shot (slot -1) belongs to no hand: gate_open is 1 if any hand's gate
+ * is open, buffer_count is the largest open buffer, and the deadlines are 0. */
 typedef struct cg_frame_telemetry {
     double  timestamp;            /* the shot's timestamp */
     double  commit_deadline;      /* pending T_commit deadline after this shot; 0 = none pending */
@@ -82,7 +86,9 @@ typedef struct cg_frame_telemetry {
     uint8_t smoothed_energy_valid;/* 1 only when HoldDetector ran on this shot: gate open,
                                      holds mode on, pose model loaded. hold_run_* are
                                      meaningful only when this is 1. */
-    uint8_t reserved[2];
+    int8_t  slot;                 /* the shot's hand slot; -1 = absent shot. Sessions
+                                     recorded before motion energy Stage 2 read 0 */
+    uint8_t reserved;
 } cg_frame_telemetry;
 
 typedef enum cg_decision_event_kind {
@@ -95,7 +101,7 @@ typedef enum cg_decision_event_kind {
 } cg_decision_event_kind;
 
 typedef enum cg_cycle_end_reason {
-    CG_CYCLE_END_ABSENT_FRAME   = 0, /* gate: the hand left the frame */
+    CG_CYCLE_END_HAND_LOST      = 0, /* gate: the hand was unseen for 200 ms */
     CG_CYCLE_END_LOW_ENERGY     = 1, /* gate: energy below t_close for k_close_ms */
     CG_CYCLE_END_BUFFER_CAP     = 2, /* gate: buffer reached gesture_buffer_size */
     CG_CYCLE_END_PHASE2_DISCARD = 3, /* Phase 2 reset the gate: no prefix, idle reset or discard */
@@ -132,6 +138,7 @@ typedef enum cg_prefix_action {
 typedef struct cg_decision_event {
     int    kind;          /* cg_decision_event_kind */
     int    reason;        /* per kind, see cg_decision_event_kind */
+    int    slot;          /* the hand the event is about */
     double timestamp;     /* shot timestamp, or the tick's `now` for timer-fired events */
     int    buffer_count;  /* CYCLE_ENDED, CYCLE_SKIPPED, PHASE3_PREDICTION: frames in the cycle */
 
@@ -188,20 +195,23 @@ void cg_recognizer_destroy(cg_recognizer_ref recognizer);
 /* Called when a gesture is detected.
  * context: opaque pointer forwarded to callback.
  * film:    transient cg_handfilm_ref — valid only for the duration of the call.
- *          Do NOT destroy it; do NOT retain it past the callback. */
+ *          Do NOT destroy it; do NOT retain it past the callback.
+ * slot:    the hand the gesture came from. */
 typedef void (*cg_gesture_callback)(void* context,
                                     const cg_gesture_prediction* prediction,
                                     cg_handfilm_ref              film,
-                                    int                          candidate_set_size);
+                                    int                          candidate_set_size,
+                                    int                          slot);
 
-/* Called when Phase-1 gate state or buffer count changes. */
-typedef void (*cg_gate_update_callback)(void* context, int gate_open, int buffer_count);
+/* Called when a hand's Phase-1 gate state or buffer count may have changed. */
+typedef void (*cg_gate_update_callback)(void* context, int slot, int gate_open, int buffer_count);
 
-/* Called when Phase-2 detects a hold (holds mode only).
+/* Called when Phase-2 detects a hold (holds mode only), on the hand in slot.
  * observed_seq / n_observed: current pose ID sequence.
  * rep_shot / normalized_coords: non-null only when retain_landmarks_for_review=1;
  *   both pointers are valid only for the duration of the call. */
 typedef void (*cg_holds_telemetry_callback)(void* context,
+                                             int    slot,
                                              int    pose_id,
                                              float  confidence,
                                              const int* observed_seq,
@@ -241,18 +251,29 @@ void cg_recognizer_set_decision_event_callback(cg_recognizer_ref          recogn
  * Runtime control
  * ---------------------------------------------------------------------- */
 
-/* Push one camera frame through the pipeline.
- * Must be called from a single serial queue/thread. */
+/* Push one shot through the pipeline. Must be called from a single serial
+ * queue/thread.
+ *
+ * Each hand has its own gate, holds, observed poses and commit timers.
+ * slot: the hand's slot from cg_hand_tracker_assign, 0 or 1. Pass every hand
+ * of a frame, one call each. A frame with no hand is one absent shot with
+ * slot -1, which only moves the time forward.
+ *
+ * Every shot first ends the cycle of any hand unseen for more than 200 ms
+ * (reason hand_lost), including the shot's own hand after a long gap. Only
+ * shots do this, never timer ticks, so a replay of the same shots makes the
+ * same decisions. */
 void cg_recognizer_process_shot(cg_recognizer_ref    recognizer,
-                                 const cg_handshot*   shot);
+                                 const cg_handshot*   shot,
+                                 int                  slot);
 
-/* Tick T_commit / T_min_buffer timers.
+/* Tick every hand's T_commit / T_min_buffer timers.
  * now: current time (seconds since Unix epoch).
  * Must be called periodically (e.g. every 10 ms) from the same serial queue.
  * Returns 1 if a commit was triggered this tick. */
 int cg_recognizer_tick_timers(cg_recognizer_ref recognizer, double now);
 
-/* Reset all Phase-1 and Phase-2 state. */
+/* Reset all Phase-1 and Phase-2 state of both hands. */
 void cg_recognizer_reset_gate(cg_recognizer_ref recognizer);
 
 /* Enable / disable Phase-1 gate at runtime. */

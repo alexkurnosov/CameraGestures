@@ -19,6 +19,8 @@ add_executable(cg_tests
     test_telemetry.cpp
     # Session capture Stage 2: recorder, manifest, reader
     test_session.cpp
+    # Motion energy Stage 2: hand slots and the film buffer
+    test_hand_tracker.cpp
 )
 
 target_link_libraries(cg_tests PRIVATE

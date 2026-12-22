@@ -295,24 +295,27 @@ struct CameraView: View {
 
     private var holdsGateOverlay: some View {
         VStack(alignment: .leading, spacing: 6) {
-            // Phase 1: gate state + buffer
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(gestureRecognizer.motionGateState == .open ? Color.green : Color.orange)
-                    .frame(width: 10, height: 10)
-                Text("Gate: \(gestureRecognizer.motionGateState.displayName)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(.white)
-                Text("·")
-                    .foregroundColor(.white.opacity(0.6))
-                Text("Buffer: \(gestureRecognizer.gateBufferCount)/\(gestureRecognizer.gateBufferCap)")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.85))
+            // Phase 1: gate state + buffer, one row per hand slot
+            ForEach(gestureRecognizer.motionGateStates.indices, id: \.self) { slot in
+                let state = gestureRecognizer.motionGateStates[slot]
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(state == .open ? Color.green : Color.orange)
+                        .frame(width: 10, height: 10)
+                    Text("Hand \(slot) gate: \(state.displayName)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                    Text("·")
+                        .foregroundColor(.white.opacity(0.6))
+                    Text("Buffer: \(gestureRecognizer.gateBufferCounts[slot])/\(gestureRecognizer.gateBufferCap)")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.85))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.black.opacity(0.65))
+                .cornerRadius(20)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.black.opacity(0.65))
-            .cornerRadius(20)
 
             // Phase 2: last detected hold
             let t = gestureRecognizer.holdsTelemetry
@@ -1091,7 +1094,7 @@ struct PendingPhase3Capture: Identifiable {
 // MARK: - Camera Preview View
 
 struct CameraPreviewView: UIViewControllerRepresentable {
-    @Binding var handTrackingPoints: [Point3D]
+    @Binding var handTrackingPoints: [[Point3D]]
     @Binding var isActive: Bool
 
     func makeUIViewController(context: Context) -> CameraPreviewController {
@@ -1152,9 +1155,9 @@ class CameraPreviewController: UIViewController {
         }
     }
 
-    func updateHandTrackingPoints(_ points: [Point3D]) {
+    func updateHandTrackingPoints(_ hands: [[Point3D]]) {
         DispatchQueue.main.async { [weak self] in
-            self?.handTrackingOverlay?.updatePoints(points)
+            self?.handTrackingOverlay?.updateHands(hands)
         }
     }
 }
@@ -1173,7 +1176,7 @@ struct HandSkeletonView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: HandTrackingOverlayView, context: Context) {
-        uiView.updatePoints(points)
+        uiView.updateHands(points.isEmpty ? [] : [points])
     }
 }
 
@@ -1238,45 +1241,34 @@ struct HoldSkeletonView: View {
 // MARK: - Hand Tracking Overlay
 
 class HandTrackingOverlayView: UIView {
-    private var handPoints: [Point3D] = []
-    private var pointsReceivedTime: TimeInterval = 0
-    private var framesRendered: Int = 0
+    /// Landmarks of each hand to draw; replaced as a whole on every frame, so a
+    /// hand that left is no longer drawn.
+    private var hands: [[Point3D]] = []
 
-    func updatePoints(_ points: [Point3D]) {
-        handPoints = points
-        pointsReceivedTime = Date().timeIntervalSince1970
+    func updateHands(_ hands: [[Point3D]]) {
+        self.hands = hands
         setNeedsDisplay()
     }
 
     override func draw(_ rect: CGRect) {
-        let drawTime = Date().timeIntervalSince1970
-        guard let context = UIGraphicsGetCurrentContext(), !handPoints.isEmpty else { return }
-        framesRendered += 1
-        //print(String(format: "<<--render_timing-->> frame=%d  draw_start=%.4f  render_lag=%.4f s", framesRendered, drawTime, drawTime - pointsReceivedTime))
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        for handPoints in hands where !handPoints.isEmpty {
+            context.setStrokeColor(UIColor.green.cgColor)
+            context.setLineWidth(2.0)
 
-        context.setStrokeColor(UIColor.green.cgColor)
-        context.setLineWidth(2.0)
+            // Draw hand landmarks
+            for point in handPoints {
+                let x = CGFloat(point.x) * rect.width
+                let y = CGFloat(point.y) * rect.height
+                context.addEllipse(in: CGRect(x: x - 3, y: y - 3, width: 6, height: 6))
+            }
+            context.strokePath()
 
-        // Draw hand landmarks
-        for point in handPoints {
-            let x = CGFloat(point.x) * rect.width
-            let y = CGFloat(point.y) * rect.height
-            let adjustedPoint = CGPoint(x: x, y: y)
-
-            context.addEllipse(in: CGRect(
-                x: adjustedPoint.x - 3,
-                y: adjustedPoint.y - 3,
-                width: 6,
-                height: 6
-            ))
+            drawHandConnections(handPoints, context: context, rect: rect)
         }
-
-        context.strokePath()
-
-        drawHandConnections(context: context, rect: rect)
     }
 
-    private func drawHandConnections(context: CGContext, rect: CGRect) {
+    private func drawHandConnections(_ handPoints: [Point3D], context: CGContext, rect: CGRect) {
         guard handPoints.count >= 21 else { return }
 
         let connections: [(Int, Int)] = [

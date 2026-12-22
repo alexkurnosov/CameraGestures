@@ -226,8 +226,11 @@ struct SessionLayersView: View {
             if let index = SessionLayers.lastIndex(in: layers.suppressed, atOrBefore: time, by: { $0.detectedAt }),
                time - layers.suppressed[index].detectedAt < recent {
                 let gesture = layers.suppressed[index]
-                parts.append(String(format: "suppressed %@ %.2f, replaced by %@",
-                                    gesture.gestureId, gesture.confidence, gesture.replacedBy))
+                parts.append(gesture.replacedBy.isEmpty
+                    ? String(format: "suppressed %@ %.2f from the other hand",
+                             gesture.gestureId, gesture.confidence)
+                    : String(format: "suppressed %@ %.2f, replaced by %@",
+                             gesture.gestureId, gesture.confidence, gesture.replacedBy))
             }
             if let index = SessionLayers.lastIndex(in: layers.commits, atOrBefore: time, by: { $0.time }),
                time - layers.commits[index].time < recent {
