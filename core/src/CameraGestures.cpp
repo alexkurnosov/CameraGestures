@@ -17,8 +17,9 @@ const char* cg_version(void) {
 // ---------------------------------------------------------------------------
 
 // The only place with default values. The bindings read them from here.
-// The energy and duration values are the starting point of the calibration in
-// Plans/motion-energy-time-units.md (server repo), Stage 4.
+// The energy and duration values were calibrated on recorded sessions to give
+// about as many gestures as the per-frame energy did at 24 fps. See
+// Metrics/motion-energy/stage4_calibration.txt in the server repo.
 cg_recognizer_config cg_recognizer_default_config(void) {
     cg_recognizer_config c{};
     c.gate_enabled        = 0;
@@ -27,14 +28,14 @@ cg_recognizer_config cg_recognizer_default_config(void) {
     c.confidence_threshold = 0.7f;
     c.retain_landmarks_for_review = 0;
 
-    c.motion_gate.t_open      = 17.5f;
-    c.motion_gate.k_open_ms   = 75.0;
-    c.motion_gate.t_close     = 7.7f;
-    c.motion_gate.k_close_ms  = 242.0;
+    c.motion_gate.t_open      = 11.5f;
+    c.motion_gate.k_open_ms   = 105.0;
+    c.motion_gate.t_close     = 10.0f;
+    c.motion_gate.k_close_ms  = 310.0;
     c.motion_gate.cooldown_ms = 1000.0;
 
-    c.holds.t_hold              = 40.0f;
-    c.holds.k_hold_ms           = 142.0;
+    c.holds.t_hold              = 52.0f;
+    c.holds.k_hold_ms           = 145.0;
     c.holds.smooth_k_ms         = 100.0;
     c.holds.t_commit_ms         = 300.0;
     c.holds.t_min_buffer_ms     = 200.0;

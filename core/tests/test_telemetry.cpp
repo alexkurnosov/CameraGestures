@@ -21,7 +21,7 @@
 
 namespace {
 
-constexpr double kDt = 0.04; // 25 fps; keeps k_open (75 ms) and k_hold (142 ms) off frame boundaries
+constexpr double kDt = 0.04; // 25 fps; keeps k_open (105 ms) and k_hold (145 ms) off frame boundaries
 
 // A straight "hand": landmark i at (0.5 + 0.01 i, 0.5 + 0.02 i). The wrist (0)
 // and middle MCP (9) fix the normalisation, so shifting every other landmark
@@ -217,7 +217,7 @@ TEST(FrameTelemetry, SmoothedEnergyAbsentWhileGateClosed) {
     rec.attach(r);
 
     Stream s;
-    s.move(60, 14.0f).still(20); // below t_open: the gate never opens
+    s.move(60, 9.0f).still(20); // below t_open: the gate never opens
     run(r, s.shots);
 
     ASSERT_EQ(rec.rows.size(), s.shots.size());
