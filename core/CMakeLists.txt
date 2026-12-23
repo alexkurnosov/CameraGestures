@@ -46,6 +46,7 @@ set(CG_SOURCES
     src/gesture_model/TFLiteBackend.cpp
     src/gesture_model/GestureModel.cpp
     # Stage 5: HandGestureRecognizing (3-phase pipeline)
+    src/hand_gesture_recognizing/MotionEnergy.cpp
     src/hand_gesture_recognizing/MotionGate.cpp
     src/hand_gesture_recognizing/HoldDetector.cpp
     src/hand_gesture_recognizing/PrefixMatcher.cpp

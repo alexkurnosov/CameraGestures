@@ -11,8 +11,14 @@
 import Foundation
 import CameraGesturesC
 
-public enum SessionReaderError: Error {
+public enum SessionReaderError: LocalizedError {
     case openFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .openFailed(let reason): return reason
+        }
+    }
 }
 
 /// The recognizer settings a session was recorded with, from its manifest.
@@ -73,7 +79,7 @@ public final class SessionReader {
     public static let absentTrack = Int(CG_SESSION_ABSENT_TRACK)
 
     /// Fails on a missing or unparsable manifest and on a format version newer
-    /// than this library reads. An interrupted session opens normally.
+    /// or older than this library reads. An interrupted session opens normally.
     public init(url: URL) throws {
         var message = [CChar](repeating: 0, count: 256)
         guard let ref = cg_session_reader_open(url.path, &message, message.count) else {

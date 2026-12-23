@@ -48,7 +48,7 @@ HandGestureRecognizing::HandGestureRecognizing(const HandGestureRecognizingConfi
     for (int i = 0; i < HandTracker::kSlots; ++i) {
         Hand& hand = hands_[i];
         hand.slot = i;
-        hand.gate = std::make_unique<MotionGate>(cfg.motion_gate, cfg.gesture_buffer_size);
+        hand.gate = std::make_unique<MotionGate>(cfg.motion_gate, cfg.gesture_buffer_ms);
         if (cfg.holds.has_value()) {
             const auto& h = *cfg.holds;
             hand.hold_detector = std::make_unique<HoldDetector>(
@@ -107,9 +107,11 @@ void HandGestureRecognizing::processShot(const cg_handshot& shot, int slot) {
         }
         if (slot >= 0 && !shot.is_absent) {
             Hand& hand = hands_[slot];
-            hand.seen           = true;
-            hand.last_shot_time = shot.timestamp;
-            handleShotWithGate(hand, shot);
+            if (!hand.seen || shot.timestamp > hand.last_shot_time) {
+                hand.seen           = true;
+                hand.last_shot_time = shot.timestamp;
+                handleShotWithGate(hand, shot);
+            }
         }
     } else {
         // Legacy per-film mode: no gate, recognition fires from handfilm stream.
@@ -157,6 +159,7 @@ void HandGestureRecognizing::resetGateState() {
 }
 
 void HandGestureRecognizing::resetHand(Hand& hand) {
+    hand.energy.reset();
     hand.gate->reset();
     if (hand.hold_detector)  hand.hold_detector->reset();
     if (hand.prefix_matcher) hand.prefix_matcher->reset();
@@ -175,27 +178,24 @@ cg_handfilm_ref HandGestureRecognizing::borrowCurrentFilm() {
 
 void HandGestureRecognizing::loseHand(Hand& hand, double now) {
     hand.seen = false;
-    // The gate treats an absent shot as the hand leaving: it ends an open
-    // cycle with hand_lost and forgets the previous frame.
-    cg_handshot absent{};
-    absent.timestamp  = now;
-    absent.handedness = CG_HAND_UNKNOWN;
-    absent.is_absent  = 1;
+    hand.energy.reset();
     const bool was_open = hand.gate->state() == MotionGateState::open;
-    handleGateEvent(hand, hand.gate->process(absent), now);
+    handleGateEvent(hand, hand.gate->loseHand(), now);
     if (was_open) reportGateUpdate(hand);
 }
 
 void HandGestureRecognizing::handleShotWithGate(Hand& hand, const cg_handshot& shot) {
-    auto event = hand.gate->process(shot);
-    frame_.raw_energy       = event.energy;
-    frame_.raw_energy_valid = event.energy_valid;
+    const MotionEnergy::Sample energy = hand.energy.process(shot);
+    frame_.raw_energy       = energy.value;
+    frame_.raw_energy_valid = energy.valid;
+
+    auto event = hand.gate->process(shot, energy);
 
     if (event.kind == MotionGate::Event::Kind::still_open) {
         hand.cycle_buffer.push_back(shot);
         // Phase-2 hold detection.
         if (hand.hold_detector && poseAvailable()) {
-            auto hold_event = hand.hold_detector->process(shot);
+            auto hold_event = hand.hold_detector->process(shot, energy);
             frame_.smoothed_valid  = hold_event.energy_valid;
             frame_.smoothed_energy = hold_event.smoothed_energy;
             frame_.hold_run_frames = hold_event.hold_run_frames;
@@ -341,7 +341,7 @@ void HandGestureRecognizing::handlePhase2Hold(
     // telemetry call-sites below; empty when flag is off).
     std::vector<float> norm_coords;
     if (config_.retain_landmarks_for_review) {
-        norm_coords = MotionGate::normalize(rep_shot);
+        norm_coords = MotionEnergy::normalize(rep_shot);
     }
 
     // Reject below τ_pose_confidence.

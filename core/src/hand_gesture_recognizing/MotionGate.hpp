@@ -1,18 +1,19 @@
 #pragma once
+#include "MotionEnergy.hpp"
 #include "CameraGestures/Types.h"
 #include <vector>
 #include <optional>
 
-// Mirror of iOS HandGestureRecognizing/MotionGate.swift.
-// Pure state machine — no threading, no callbacks, no I/O.
-// Feed HandShots in order, inspect the returned Event.
+// Pure state machine, with no threading, no callbacks and no I/O.
+// Feed one hand's shots in order, inspect the returned Event.
 
+// Defaults are in cg_recognizer_default_config().
 struct MotionGateConfig {
-    float  t_open      = 1.0f;
-    double k_open_ms   = 33.0;
-    float  t_close     = 0.5f;
-    double k_close_ms  = 200.0;
-    double cooldown_ms = 1000.0;
+    float  t_open      = 0.0f; // per second, see MotionEnergy
+    double k_open_ms   = 0.0;
+    float  t_close     = 0.0f;
+    double k_close_ms  = 0.0;
+    double cooldown_ms = 0.0;
 };
 
 enum class MotionGateState { closed, open };
@@ -25,40 +26,36 @@ public:
         // and the buffer cap both close the gate on the same frame, low_energy wins.
         enum class EndReason { none, hand_lost, low_energy, buffer_cap };
         Kind                   kind;
-        int                    buffer_count = 0;
         std::vector<cg_handshot> cycle_buffer; // only set for cycle_ended
         EndReason              end_reason   = EndReason::none;
-        // The energy this frame was compared against the thresholds. energy_valid
-        // is false when there was no previous frame to diff against (energy 0 was
-        // used) or the frame was absent.
-        float                  energy       = 0.0f;
-        bool                   energy_valid = false;
     };
 
-    explicit MotionGate(const MotionGateConfig& cfg, int buffer_cap = 30);
+    // buffer_ms: the longest cycle, counted from the shot that opened the gate.
+    MotionGate(const MotionGateConfig& cfg, double buffer_ms);
 
     void reset();
 
-    // Feed one frame; returns the event this frame produced.
-    Event process(const cg_handshot& shot);
+    // Feed one present shot and its energy; returns the event it produced.
+    // A shot without energy neither starts nor continues a run.
+    Event process(const cg_handshot& shot, const MotionEnergy::Sample& energy);
+
+    // The hand is gone: ends an open cycle.
+    Event loseHand();
 
     MotionGateState state()        const { return state_; }
     int             bufferCount()  const { return static_cast<int>(gate_buffer_.size()); }
 
-    // Static helpers (public so HoldDetector can reuse them).
-    // Returns wrist-relative, scale-normalised 63-dim vector, or empty on degenerate input.
-    static std::vector<float> normalize(const cg_handshot& shot);
-    // Sum of per-landmark L2 distances between two 63-dim vectors.
-    static float energy(const std::vector<float>& current,
-                        const std::vector<float>& previous);
-
 private:
     MotionGateConfig          config_;
-    int                       buffer_cap_;
-    MotionGateState           state_  = MotionGateState::closed;
+    double                    buffer_ms_;
+    MotionGateState           state_     = MotionGateState::closed;
+    double                    open_time_ = 0.0;
 
-    std::vector<float>        prev_coords_;
+    // Start of the current run. It is the time of the frame before the run,
+    // because the run's first energy covers the time since that frame.
     std::optional<double>     above_threshold_since_;
     std::optional<double>     below_threshold_since_;
     std::vector<cg_handshot>  gate_buffer_;
+
+    Event endCycle(Event::EndReason reason);
 };

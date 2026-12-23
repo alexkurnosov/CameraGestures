@@ -293,7 +293,7 @@ TEST(SessionRoundTrip, ShotsRowsAndEventsReadBackBitForBit) {
     EXPECT_EQ(cfg.motion_gate.k_close_ms, want.motion_gate.k_close_ms);
     EXPECT_EQ(cfg.holds.t_hold, want.holds.t_hold);
     EXPECT_EQ(cfg.holds.t_min_buffer_ms, want.holds.t_min_buffer_ms);
-    EXPECT_EQ(cfg.gesture_buffer_size, want.gesture_buffer_size);
+    EXPECT_EQ(cfg.gesture_buffer_ms, want.gesture_buffer_ms);
     EXPECT_EQ(bypass, 0);
 
     double t0 = 0, t1 = 0;
@@ -753,6 +753,24 @@ TEST(SessionFormatVersion, FutureManifestVersionIsRejectedClearly) {
     EXPECT_NE(msg.find("newer"), std::string::npos) << msg;
 }
 
+TEST(SessionFormatVersion, VersionBelowTheMinimumIsOutdated) {
+    ScratchDir tmp;
+    ASSERT_TRUE(recordFeed(tmp.bundle(), motionFeed(20, 5, false), 8));
+    const fs::path mf = fs::path(tmp.bundle()) / "manifest.json";
+    json j = json::parse(readFile(mf));
+    const int old = CG_SESSION_MIN_FORMAT_VERSION - 1;
+    j["format_version"] = old;
+    writeFile(mf, j.dump());
+
+    char err[512] = {0};
+    EXPECT_EQ(cg_session_reader_open(tmp.bundle().c_str(), err, sizeof(err)), nullptr);
+    EXPECT_NE(std::string(err).find("outdated format"), std::string::npos) << err;
+    // An app can still tell an outdated session from a damaged one.
+    EXPECT_EQ(cg_session_bundle_format_version(tmp.bundle().c_str()), old);
+    writeFile(mf, "{not json");
+    EXPECT_EQ(cg_session_bundle_format_version(tmp.bundle().c_str()), 0);
+}
+
 TEST(SessionFormatVersion, FutureStreamVersionIsRejectedClearly) {
     ScratchDir tmp;
     ASSERT_TRUE(recordFeed(tmp.bundle(), motionFeed(20, 5, false), 8));
@@ -795,6 +813,14 @@ TEST(SessionFixtures, CommittedBundlesOpenCompleteAndMatchTheirCounts) {
         if (entry.path().extension() != ".cgsession") continue;
         ++bundles;
         SCOPED_TRACE(entry.path().string());
+        // Version 1 until motion energy Stage 5 regenerates the fixtures from
+        // the corpus: they have no PTS, so they cannot be converted.
+        if (cg_session_bundle_format_version(entry.path().c_str()) < CG_SESSION_MIN_FORMAT_VERSION) {
+            char err[512] = "";
+            EXPECT_EQ(cg_session_reader_open(entry.path().c_str(), err, sizeof(err)), nullptr);
+            EXPECT_NE(std::string(err).find("outdated format"), std::string::npos) << err;
+            continue;
+        }
         cg_session_reader_ref rd = openOrFail(entry.path().string());
         ASSERT_NE(rd, nullptr);
         EXPECT_EQ(cg_session_reader_is_complete(rd), 1);

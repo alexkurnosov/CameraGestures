@@ -4,6 +4,10 @@ Real `.cgsession` bundles (format version 1) for the Training App's Sessions tab
 and for the reader regression test (`SessionFixtures.*` in `test_session.cpp`).
 They hold hand landmarks only, no images or video.
 
+The library refuses format version 1 since motion energy Stage 3, and these bundles
+have no capture times (PTS), so they cannot be converted. Until Stage 5 regenerates
+them, the test only checks that they are refused as outdated.
+
 | Bundle | Content |
 |---|---|
 | `corpus_holds.cgsession` | 20 phase3 films (first 4 of each gesture) end to end, one hand, holds mode: 605 shots, 59 s |

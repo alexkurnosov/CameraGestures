@@ -4,128 +4,68 @@
 HoldDetector::HoldDetector(const HoldDetectorConfig& cfg) : config_(cfg) {}
 
 void HoldDetector::reset() {
-    history_.clear();
-    prev_coords_.clear();
-    in_hold_         = false;
-    hold_start_idx_  = 0;
-    hold_argmin_idx_ = 0;
-    hold_argmin_e_   = std::numeric_limits<float>::infinity();
-    hold_emitted_    = false;
+    window_.clear();
+    in_hold_ = false;
 }
 
-HoldDetector::Event HoldDetector::process(const cg_handshot& shot) {
-    if (shot.is_absent) {
-        auto ev = finishCurrentHold();
-        reset();
-        if (ev) return *ev;
-        return {};
+HoldDetector::Event HoldDetector::process(const cg_handshot& shot, const MotionEnergy::Sample& energy) {
+    Event ev;
+    if (!energy.valid) {
+        in_hold_ = false;
+        return ev;
     }
 
-    auto curr_coords = MotionGate::normalize(shot);
-    float raw_e = 0.0f;
-    if (!prev_coords_.empty() && !curr_coords.empty()) {
-        raw_e = MotionGate::energy(curr_coords, prev_coords_);
-    }
-    prev_coords_ = curr_coords;
-    Frame fr;
-    fr.shot       = shot;
-    fr.raw_energy = raw_e;
-    history_.push_back(fr);
+    const double now          = shot.timestamp;
+    const double window_start = now - config_.smooth_k_ms / 1000.0;
+    window_.push_back({energy.prev_time, now, energy.value});
+    window_.erase(window_.begin(), std::find_if(window_.begin(), window_.end(),
+        [&](const Interval& i) { return i.end > window_start; }));
 
-    // Prune history older than 5 s to bound memory.
-    const double cutoff = shot.timestamp - 5.0;
-    int prune = 0;
-    while (prune < static_cast<int>(history_.size()) &&
-           history_[prune].shot.timestamp < cutoff) ++prune;
-    if (prune > 0) {
-        history_.erase(history_.begin(), history_.begin() + prune);
-        if (in_hold_) {
-            hold_start_idx_  = std::max(0, hold_start_idx_  - prune);
-            hold_argmin_idx_ = std::max(0, hold_argmin_idx_ - prune);
-        }
-    }
-
-    int cur_idx = static_cast<int>(history_.size()) - 1;
-    float smoothed = smoothedEnergy(cur_idx);
-
-    Event ev = decide(shot, cur_idx, smoothed);
+    const float smoothed = config_.smooth_k_ms > 0.0 ? smoothedEnergy(now) : energy.value;
     ev.energy_valid    = true;
     ev.smoothed_energy = smoothed;
-    if (in_hold_) {
-        ev.hold_run_frames = cur_idx - hold_start_idx_ + 1;
-        ev.hold_run_ms     = (shot.timestamp - history_[hold_start_idx_].shot.timestamp) * 1000.0;
-    }
-    return ev;
-}
 
-HoldDetector::Event HoldDetector::decide(const cg_handshot& shot, int cur_idx, float smoothed) {
-    if (smoothed < config_.t_hold) {
+    const bool below = smoothed < config_.t_hold;
+    if (below) {
         if (!in_hold_) {
-            in_hold_         = true;
-            hold_emitted_    = false;
-            hold_start_idx_  = cur_idx;
-            hold_argmin_idx_ = cur_idx;
-            hold_argmin_e_   = smoothed;
-        } else if (smoothed < hold_argmin_e_) {
-            hold_argmin_e_   = smoothed;
-            hold_argmin_idx_ = cur_idx;
-        }
-
-        if (!hold_emitted_) {
-            double start_t    = history_[hold_start_idx_].shot.timestamp;
-            double duration_ms = (shot.timestamp - start_t) * 1000.0;
-            if (duration_ms >= config_.k_hold_ms) {
-                hold_emitted_ = true;
-                Event ev;
-                ev.hold_detected = true;
-                ev.rep_shot      = history_[hold_argmin_idx_].shot;
-                ev.start_time    = start_t;
-                ev.end_time      = shot.timestamp;
-                return ev;
-            }
-        }
-    } else {
-        if (in_hold_) {
-            auto ev = finishCurrentHold();
-            in_hold_       = false;
-            hold_argmin_e_ = std::numeric_limits<float>::infinity();
+            in_hold_       = true;
             hold_emitted_  = false;
-            if (ev) return *ev;
+            hold_start_    = energy.prev_time;
+            hold_frames_   = 0;
+            hold_argmin_e_ = std::numeric_limits<float>::infinity();
         }
+        ++hold_frames_;
+        if (smoothed < hold_argmin_e_) {
+            hold_argmin_e_ = smoothed;
+            hold_argmin_   = shot;
+        }
+        ev.hold_run_frames = hold_frames_;
+        ev.hold_run_ms     = (now - hold_start_) * 1000.0;
     }
-    return {};
-}
 
-float HoldDetector::lastSmoothedEnergy() const {
-    if (history_.empty()) return 0.0f;
-    return smoothedEnergy(static_cast<int>(history_.size()) - 1);
-}
-
-std::optional<HoldDetector::Event> HoldDetector::finishCurrentHold() {
-    if (!in_hold_ || hold_emitted_) return std::nullopt;
-
-    double start_t    = history_[hold_start_idx_].shot.timestamp;
-    double end_t      = history_.back().shot.timestamp;
-    double duration_ms = (end_t - start_t) * 1000.0;
-    if (duration_ms < config_.k_hold_ms) return std::nullopt;
-
-    Event ev;
-    ev.hold_detected = true;
-    ev.rep_shot      = history_[hold_argmin_idx_].shot;
-    ev.start_time    = start_t;
-    ev.end_time      = end_t;
+    // The frame that ends a run counts toward its length too. k_hold_ms is set
+    // for that: about a fifth of the recorded holds complete on such a frame.
+    if (in_hold_ && !hold_emitted_ && (now - hold_start_) * 1000.0 >= config_.k_hold_ms) {
+        hold_emitted_    = true;
+        ev.hold_detected = true;
+        ev.rep_shot      = hold_argmin_;
+        ev.start_time    = hold_start_;
+        ev.end_time      = now;
+    }
+    if (!below) in_hold_ = false;
     return ev;
 }
 
-float HoldDetector::smoothedEnergy(int index) const {
-    double target_t   = history_[index].shot.timestamp;
-    double window_start = target_t - config_.smooth_k_ms / 1000.0;
-    float sum = 0.0f;
-    int   cnt = 0;
-    for (int i = index; i >= 0; --i) {
-        if (history_[i].shot.timestamp < window_start) break;
-        sum += history_[i].raw_energy;
-        ++cnt;
+// Mean over the last smooth_k_ms, weighted by time. Only the part of a frame's
+// interval inside the window counts, so a frame that is almost exactly
+// smooth_k_ms old does not change the result by being just in or just out.
+float HoldDetector::smoothedEnergy(double now) const {
+    const double window_start = now - config_.smooth_k_ms / 1000.0;
+    double sum = 0.0, weight = 0.0;
+    for (const auto& i : window_) {
+        const double w = i.end - std::max(i.start, window_start);
+        sum    += i.energy * w;
+        weight += w;
     }
-    return cnt > 0 ? sum / static_cast<float>(cnt) : 0.0f;
+    return static_cast<float>(sum / weight);
 }

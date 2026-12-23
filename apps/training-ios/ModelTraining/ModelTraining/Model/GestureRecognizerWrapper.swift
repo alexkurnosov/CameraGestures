@@ -19,7 +19,6 @@ class GestureRecognizerWrapper: ObservableObject {
     // Phase 1 gate state per hand slot (updated via motionGateUpdateCallback)
     @Published var motionGateStates: [MotionGateState] = [.closed, .closed]
     @Published var gateBufferCounts: [Int] = [0, 0]
-    var gateBufferCap: Int { recognizer.getConfig().gestureBufferSize }
 
     // Phase 2 telemetry (updated via holdsModeTelemetryCallback)
     @Published var holdsTelemetry: HoldsTelemetry = HoldsTelemetry()
@@ -90,7 +89,6 @@ class GestureRecognizerWrapper: ObservableObject {
             handsRecognizingConfig: appSettings.cameraConfig,
             gestureModelConfig: .defaultConfig,
             enableRealTimeProcessing: true,
-            gestureBufferSize: 30,
             confidenceThreshold: appSettings.confidenceThreshold,
             motionGateConfig: .defaultConfig,
             holdsConfig: .defaultConfig,

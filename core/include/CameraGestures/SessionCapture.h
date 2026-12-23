@@ -20,7 +20,7 @@ extern "C" {
  *   events.jsonl         decision events ("source": "core"), binding events
  *                        ("source": "binding") and recorder events
  *                        ("source": "recorder"), one JSON object per line
- *   labels.jsonl         reserved, empty in format version 1
+ *   labels.jsonl         reserved, empty
  *   video.mov            optional; written by the platform binding, described
  *                        by cg_session_video_info in the manifest
  *
@@ -32,7 +32,10 @@ extern "C" {
  * reports a torn or corrupt one as truncation.
  * ---------------------------------------------------------------------- */
 
-#define CG_SESSION_FORMAT_VERSION        1
+/* Version 2: motion energy, its thresholds and the buffer limit are in time
+ * units. Raise the minimum when older sessions can no longer be read as they are. */
+#define CG_SESSION_FORMAT_VERSION        2
+#define CG_SESSION_MIN_FORMAT_VERSION    2
 #define CG_SESSION_DEFAULT_CHUNK_RECORDS 64
 #define CG_SESSION_ABSENT_TRACK          (-1)
 
@@ -233,13 +236,17 @@ typedef struct cg_session_file_records {
 
 /* Returns NULL on failure and writes the reason to error_buf (may be NULL).
  * Fails on a missing or unparsable manifest and on a format version newer
- * than CG_SESSION_FORMAT_VERSION. A truncated stream is not a failure. */
+ * than CG_SESSION_FORMAT_VERSION or older than CG_SESSION_MIN_FORMAT_VERSION
+ * ("outdated format"). A truncated stream is not a failure. */
 cg_session_reader_ref cg_session_reader_open(const char* bundle_path,
                                              char*       error_buf,
                                              size_t      error_buf_len);
 void cg_session_reader_close(cg_session_reader_ref reader);
 
 int cg_session_reader_format_version(cg_session_reader_ref reader);
+/* Format version of a bundle, also of one the reader refuses for its version.
+ * 0 = no readable session manifest. */
+int cg_session_bundle_format_version(const char* bundle_path);
 /* 1 when the recorder stopped cleanly and finalised the manifest. */
 int cg_session_reader_is_complete(cg_session_reader_ref reader);
 /* 1 when any stream ends in a partial or corrupt chunk; the records before
@@ -313,8 +320,7 @@ const char* cg_session_reader_event_json(cg_session_reader_ref reader, size_t i)
  *
  * Divergence: replayed row i is compared with recorded row i, field by field
  * and exactly. Core events are compared as JSON objects, every member except
- * "t" (and "slot" when the recording has none: sessions from before hand
- * slots), in order, per unit: a run of consecutive rows with the same timestamp
+ * "t", in order, per unit: a run of consecutive rows with the same timestamp
  * and track (on a device almost always one row; corpus films repeat frame
  * times). An event belongs to a row as follows:
  *   - made by a shot: that shot's row, found in the recording by timestamp

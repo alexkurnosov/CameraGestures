@@ -21,6 +21,10 @@ add_executable(cg_tests
     test_session.cpp
     # Motion energy Stage 2: hand slots and the film buffer
     test_hand_tracker.cpp
+    # Motion energy Stage 3: energy per second and the session converter
+    test_motion_energy.cpp
+    test_session_convert.cpp
+    replay_rig/SessionConvert.cpp
 )
 
 target_link_libraries(cg_tests PRIVATE
@@ -33,6 +37,8 @@ target_include_directories(cg_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/third_party/nlohmann_json
     ${CMAKE_SOURCE_DIR}/src/gesture_model
     ${CMAKE_SOURCE_DIR}/src/hand_gesture_recognizing
+    ${CMAKE_SOURCE_DIR}/src/session
+    ${CMAKE_CURRENT_SOURCE_DIR}/replay_rig
 )
 
 include(GoogleTest)
@@ -41,7 +47,7 @@ gtest_discover_tests(cg_tests WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
 # ---- Stage 5: replay rig (standalone CLI, not a gtest target) ---------------
 
-add_executable(replay_rig replay_rig/replay_main.cpp)
+add_executable(replay_rig replay_rig/replay_main.cpp replay_rig/SessionConvert.cpp)
 
 target_link_libraries(replay_rig PRIVATE CameraGestures)
 
@@ -50,6 +56,7 @@ target_include_directories(replay_rig PRIVATE
     ${CMAKE_SOURCE_DIR}/third_party/nlohmann_json
     ${CMAKE_SOURCE_DIR}/src/gesture_model
     ${CMAKE_SOURCE_DIR}/src/hand_gesture_recognizing
+    ${CMAKE_SOURCE_DIR}/src/session
 )
 
 # ---- Session capture Stage 4: video alignment check (standalone CLI) --------

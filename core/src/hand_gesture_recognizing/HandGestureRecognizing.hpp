@@ -1,4 +1,5 @@
 #pragma once
+#include "MotionEnergy.hpp"
 #include "MotionGate.hpp"
 #include "HoldDetector.hpp"
 #include "PrefixMatcher.hpp"
@@ -24,32 +25,35 @@
 // Configuration
 // --------------------------------------------------------------------------
 
+// Defaults are in cg_recognizer_default_config().
 struct HoldsConfig {
-    float  t_hold             = 2.10f;
-    double k_hold_ms          = 100.0;
-    double smooth_k_ms        = 100.0;
-    double t_commit_ms        = 300.0;
-    double t_min_buffer_ms    = 200.0;
-    float  tau_pose_confidence = 0.6f;
-    float  tau_phase3_confidence = 0.7f;
+    float  t_hold             = 0.0f;
+    double k_hold_ms          = 0.0;
+    double smooth_k_ms        = 0.0;
+    double t_commit_ms        = 0.0;
+    double t_min_buffer_ms    = 0.0;
+    float  tau_pose_confidence = 0.0f;
+    float  tau_phase3_confidence = 0.0f;
 };
 
 struct HandGestureRecognizingConfig {
     // Phase 1
     bool             gate_enabled       = false;
     MotionGateConfig motion_gate;
-    int              gesture_buffer_size = 30;
+    double           gesture_buffer_ms = 0.0; // counted from the shot that opened the gate
 
     // Phase 2 (optional — when present, holds-mode is active)
     std::optional<HoldsConfig> holds;
 
     // Phase 3
-    float confidence_threshold = 0.7f;
+    float confidence_threshold = 0.0f;
 
     // Review support: when true, rep_shot + normalized_coords are populated in
     // the holds-telemetry callback (training app only; production apps pay no cost).
     bool retain_landmarks_for_review = false;
 };
+
+HandGestureRecognizingConfig toCppConfig(const cg_recognizer_config& c);
 
 // --------------------------------------------------------------------------
 // Callbacks (all invoked synchronously, i.e. on the caller's thread)
@@ -115,7 +119,9 @@ public:
 
     // Main per-shot entry point. slot: the hand's slot from HandTracker, or -1
     // for an absent shot, which only moves the time forward. Every shot first
-    // ends the cycle of any hand unseen for longer than kHandLostSec.
+    // ends the cycle of any hand unseen for longer than kHandLostSec. A shot
+    // that is not later than the hand's last one is ignored, because some
+    // training films repeat a timestamp.
     // Fires on_gesture synchronously if a gesture is detected.
     void processShot(const cg_handshot& shot, int slot);
 
@@ -144,6 +150,7 @@ private:
     // callbacks are shared.
     struct Hand {
         int                            slot = 0;
+        MotionEnergy                   energy; // outlives a cycle: it restarts only with the hand
         std::unique_ptr<MotionGate>    gate;
         std::unique_ptr<HoldDetector>  hold_detector;
         std::unique_ptr<PrefixMatcher> prefix_matcher;

@@ -1,5 +1,6 @@
 #include "CameraGestures/CameraGestures.h"
 #include "SessionFormat.hpp"
+#include "SessionInternal.hpp"
 #include "SessionManifest.hpp"
 
 #include <algorithm>
@@ -192,6 +193,7 @@ const char* keep(std::vector<std::unique_ptr<std::string>>& store, const json& v
 
 struct cg_session_reader_s {
     std::string bundle;
+    int         min_version = CG_SESSION_MIN_FORMAT_VERSION;
     json        manifest;
     std::string manifest_text;
     int         format_version = 0;
@@ -222,7 +224,8 @@ struct cg_session_reader_s {
         return it == shots.end() ? nullptr : it->second.get();
     }
 
-    bool load(std::string* error) {
+    // The manifest and its format version, whether or not it is supported.
+    bool loadManifest(std::string* error) {
         if (!readWholeFile(joinPath(bundle, kManifestFile), &manifest_text)) {
             *error = "no manifest.json in " + bundle;
             return false;
@@ -239,6 +242,16 @@ struct cg_session_reader_s {
             return false;
         }
         format_version = manifest["format_version"].get<int>();
+        return true;
+    }
+
+    bool load(std::string* error) {
+        if (!loadManifest(error)) return false;
+        if (format_version < min_version) {
+            *error = "outdated format: version " + std::to_string(format_version)
+                   + ", the minimum is " + std::to_string(min_version);
+            return false;
+        }
         if (format_version > CG_SESSION_FORMAT_VERSION) {
             *error = "session format version " + std::to_string(format_version)
                    + " is newer than this library supports ("
@@ -374,6 +387,14 @@ int cg_session_reader_format_version(cg_session_reader_ref reader) {
     return reader ? reader->format_version : 0;
 }
 
+int cg_session_bundle_format_version(const char* bundle_path) {
+    if (!bundle_path) return 0;
+    cg_session_reader_s r;
+    r.bundle = bundle_path;
+    std::string error;
+    return r.loadManifest(&error) ? r.format_version : 0;
+}
+
 int cg_session_reader_is_complete(cg_session_reader_ref reader) {
     return reader && reader->complete ? 1 : 0;
 }
@@ -487,3 +508,10 @@ const char* cg_session_reader_event_json(cg_session_reader_ref reader, size_t i)
 }
 
 } // extern "C"
+
+cg_session_reader_ref cgsession::openAnyVersion(const std::string& bundle_path, std::string* error) {
+    auto r = std::make_unique<cg_session_reader_s>();
+    r->bundle      = bundle_path;
+    r->min_version = 1;
+    return r->load(error) ? r.release() : nullptr;
+}

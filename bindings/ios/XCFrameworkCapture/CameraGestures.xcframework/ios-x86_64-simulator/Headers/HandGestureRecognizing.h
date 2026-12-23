@@ -18,6 +18,14 @@ typedef struct cg_recognizer_s* cg_recognizer_ref;
  * Configuration
  * ---------------------------------------------------------------------- */
 
+/* Motion energy is the sum of the 21 landmark distances between a hand and the
+ * same hand at least 60 ms earlier, divided by the time between them, with both
+ * hands normalised to their size. Its unit is hand sizes per second, and
+ * t_open, t_close and t_hold are in that unit. A shot has no energy when the
+ * earlier frame is missing or more than 200 ms older.
+ *
+ * Every duration of a run counts from the frame before the run. */
+
 /* Phase-1 motion gate parameters. */
 typedef struct cg_motion_gate_config {
     float  t_open;       /* energy threshold to open the gate */
@@ -42,7 +50,7 @@ typedef struct cg_holds_config {
 typedef struct cg_recognizer_config {
     int                  gate_enabled;       /* bool: 1 to enable Phase-1 gate */
     cg_motion_gate_config motion_gate;
-    int                  gesture_buffer_size; /* rolling buffer cap (frames) */
+    double               gesture_buffer_ms;   /* longest cycle, from the shot that opened the gate (ms) */
     int                  holds_enabled;       /* bool: 1 to enable Phase-2 holds mode */
     cg_holds_config      holds;
     float                confidence_threshold; /* Phase-3 threshold (unrestricted path) */
@@ -50,7 +58,7 @@ typedef struct cg_recognizer_config {
                                                          in holds-telemetry callback */
 } cg_recognizer_config;
 
-/* Returns a config struct pre-filled with the same defaults as the iOS V1 pod. */
+/* The library's default parameters, defined only here. */
 cg_recognizer_config cg_recognizer_default_config(void);
 
 /* -------------------------------------------------------------------------
@@ -81,13 +89,13 @@ typedef struct cg_frame_telemetry {
     uint8_t is_absent;
     uint8_t gate_enabled;         /* 0 = Phase 1 disabled; the shot was not processed */
     uint8_t gate_open;            /* gate state after this shot, including Phase-2 resets */
-    uint8_t raw_energy_valid;     /* 0 = no previous frame to diff against (the gate used 0),
-                                     absent shot, or gate disabled */
+    uint8_t raw_energy_valid;     /* 0 = no frame of the hand to compare with, a shot not
+                                     later than the hand's last one, an absent shot, or
+                                     gate disabled */
     uint8_t smoothed_energy_valid;/* 1 only when HoldDetector ran on this shot: gate open,
-                                     holds mode on, pose model loaded. hold_run_* are
+                                     holds mode on, pose model loaded, raw energy valid. hold_run_* are
                                      meaningful only when this is 1. */
-    int8_t  slot;                 /* the shot's hand slot; -1 = absent shot. Sessions
-                                     recorded before motion energy Stage 2 read 0 */
+    int8_t  slot;                 /* the shot's hand slot; -1 = absent shot */
     uint8_t reserved;
 } cg_frame_telemetry;
 
@@ -103,7 +111,7 @@ typedef enum cg_decision_event_kind {
 typedef enum cg_cycle_end_reason {
     CG_CYCLE_END_HAND_LOST      = 0, /* gate: the hand was unseen for 200 ms */
     CG_CYCLE_END_LOW_ENERGY     = 1, /* gate: energy below t_close for k_close_ms */
-    CG_CYCLE_END_BUFFER_CAP     = 2, /* gate: buffer reached gesture_buffer_size */
+    CG_CYCLE_END_BUFFER_CAP     = 2, /* gate: cycle reached gesture_buffer_ms */
     CG_CYCLE_END_PHASE2_DISCARD = 3, /* Phase 2 reset the gate: no prefix, idle reset or discard */
     CG_CYCLE_END_COMMITTED      = 4, /* a Phase-2 commit reset the gate */
     CG_CYCLE_END_EXTERNAL_RESET = 5  /* cg_recognizer_reset_gate / gate disabled while open */
@@ -262,7 +270,8 @@ void cg_recognizer_set_decision_event_callback(cg_recognizer_ref          recogn
  * Every shot first ends the cycle of any hand unseen for more than 200 ms
  * (reason hand_lost), including the shot's own hand after a long gap. Only
  * shots do this, never timer ticks, so a replay of the same shots makes the
- * same decisions. */
+ * same decisions. A shot that is not later than its hand's last one is ignored,
+ * apart from its telemetry row. */
 void cg_recognizer_process_shot(cg_recognizer_ref    recognizer,
                                  const cg_handshot*   shot,
                                  int                  slot);

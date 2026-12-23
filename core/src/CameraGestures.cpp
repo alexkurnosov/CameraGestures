@@ -16,22 +16,25 @@ const char* cg_version(void) {
 // cg_recognizer_default_config
 // ---------------------------------------------------------------------------
 
+// The only place with default values. The bindings read them from here.
+// The energy and duration values are the starting point of the calibration in
+// Plans/motion-energy-time-units.md (server repo), Stage 4.
 cg_recognizer_config cg_recognizer_default_config(void) {
     cg_recognizer_config c{};
     c.gate_enabled        = 0;
-    c.gesture_buffer_size = 30;
+    c.gesture_buffer_ms   = 1250.0;
     c.holds_enabled       = 0;
     c.confidence_threshold = 0.7f;
     c.retain_landmarks_for_review = 0;
 
-    c.motion_gate.t_open      = 1.0f;
-    c.motion_gate.k_open_ms   = 33.0;
-    c.motion_gate.t_close     = 0.5f;
-    c.motion_gate.k_close_ms  = 200.0;
+    c.motion_gate.t_open      = 17.5f;
+    c.motion_gate.k_open_ms   = 75.0;
+    c.motion_gate.t_close     = 7.7f;
+    c.motion_gate.k_close_ms  = 242.0;
     c.motion_gate.cooldown_ms = 1000.0;
 
-    c.holds.t_hold              = 2.10f;
-    c.holds.k_hold_ms           = 100.0;
+    c.holds.t_hold              = 40.0f;
+    c.holds.k_hold_ms           = 142.0;
     c.holds.smooth_k_ms         = 100.0;
     c.holds.t_commit_ms         = 300.0;
     c.holds.t_min_buffer_ms     = 200.0;
@@ -119,32 +122,36 @@ struct cg_recognizer_s {
     }
 };
 
-static HandGestureRecognizingConfig toCppConfig(const cg_recognizer_config* c) {
+} // extern "C"
+
+HandGestureRecognizingConfig toCppConfig(const cg_recognizer_config& c) {
     HandGestureRecognizingConfig cfg;
-    cfg.gate_enabled = c->gate_enabled != 0;
-    cfg.gesture_buffer_size = c->gesture_buffer_size;
-    cfg.confidence_threshold = c->confidence_threshold;
+    cfg.gate_enabled = c.gate_enabled != 0;
+    cfg.gesture_buffer_ms = c.gesture_buffer_ms;
+    cfg.confidence_threshold = c.confidence_threshold;
 
-    cfg.motion_gate.t_open     = c->motion_gate.t_open;
-    cfg.motion_gate.k_open_ms  = c->motion_gate.k_open_ms;
-    cfg.motion_gate.t_close    = c->motion_gate.t_close;
-    cfg.motion_gate.k_close_ms = c->motion_gate.k_close_ms;
-    cfg.motion_gate.cooldown_ms = c->motion_gate.cooldown_ms;
+    cfg.motion_gate.t_open     = c.motion_gate.t_open;
+    cfg.motion_gate.k_open_ms  = c.motion_gate.k_open_ms;
+    cfg.motion_gate.t_close    = c.motion_gate.t_close;
+    cfg.motion_gate.k_close_ms = c.motion_gate.k_close_ms;
+    cfg.motion_gate.cooldown_ms = c.motion_gate.cooldown_ms;
 
-    if (c->holds_enabled) {
+    if (c.holds_enabled) {
         HoldsConfig h;
-        h.t_hold              = c->holds.t_hold;
-        h.k_hold_ms           = c->holds.k_hold_ms;
-        h.smooth_k_ms         = c->holds.smooth_k_ms;
-        h.t_commit_ms         = c->holds.t_commit_ms;
-        h.t_min_buffer_ms     = c->holds.t_min_buffer_ms;
-        h.tau_pose_confidence  = c->holds.tau_pose_confidence;
-        h.tau_phase3_confidence = c->holds.tau_phase3_confidence;
+        h.t_hold              = c.holds.t_hold;
+        h.k_hold_ms           = c.holds.k_hold_ms;
+        h.smooth_k_ms         = c.holds.smooth_k_ms;
+        h.t_commit_ms         = c.holds.t_commit_ms;
+        h.t_min_buffer_ms     = c.holds.t_min_buffer_ms;
+        h.tau_pose_confidence  = c.holds.tau_pose_confidence;
+        h.tau_phase3_confidence = c.holds.tau_phase3_confidence;
         cfg.holds = h;
     }
-    cfg.retain_landmarks_for_review = c->retain_landmarks_for_review != 0;
+    cfg.retain_landmarks_for_review = c.retain_landmarks_for_review != 0;
     return cfg;
 }
+
+extern "C" {
 
 // ---------------------------------------------------------------------------
 // Lifecycle
@@ -153,7 +160,7 @@ static HandGestureRecognizingConfig toCppConfig(const cg_recognizer_config* c) {
 cg_recognizer_ref cg_recognizer_create(const cg_recognizer_config* config,
                                         cg_gesture_model_ref gesture_model) {
     if (!config) return nullptr;
-    auto* obj = new(std::nothrow) cg_recognizer_s(toCppConfig(config));
+    auto* obj = new(std::nothrow) cg_recognizer_s(toCppConfig(*config));
     if (!obj) return nullptr;
     obj->c_config = *config;
 

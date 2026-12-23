@@ -124,6 +124,9 @@ public final class SessionCaptureConsent {
 /// A session found in `SessionRecorder.sessionsDirectory()`.
 public struct StoredSession {
     public let url: URL
+    /// The session is in an older format than this library can open. It can
+    /// still be shared or deleted; everything below is 0 or false.
+    public let isOutdated: Bool
     /// False when the app was killed while recording. The session is still
     /// readable up to the last chunk that reached the disk.
     public let isComplete: Bool
@@ -196,8 +199,9 @@ public final class SessionRecorder {
         return dir
     }
 
-    /// Every readable session on the device, oldest first, including ones cut
-    /// short by a kill.
+    /// Every session on the device, oldest first, including ones cut short by a
+    /// kill and ones in an outdated format. Damaged ones, and ones from a newer
+    /// library, are left out.
     public static func storedSessions() -> [StoredSession] {
         guard let dir = try? sessionsDirectory(),
               let urls = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
@@ -207,6 +211,11 @@ public final class SessionRecorder {
             .filter { $0.pathExtension == "cgsession" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
             .compactMap { url in
+                let version = cg_session_bundle_format_version(url.path)
+                if version > 0, version < CG_SESSION_MIN_FORMAT_VERSION {
+                    return StoredSession(url: url, isOutdated: true, isComplete: false, isTruncated: false,
+                                         shotCount: 0, telemetryCount: 0, eventCount: 0, duration: 0)
+                }
                 guard let reader = cg_session_reader_open(url.path, nil, 0) else { return nil }
                 defer { cg_session_reader_close(reader) }
                 var shots = 0
@@ -217,6 +226,7 @@ public final class SessionRecorder {
                 cg_session_reader_time_range(reader, &start, &end)
                 return StoredSession(
                     url:            url,
+                    isOutdated:     false,
                     isComplete:     cg_session_reader_is_complete(reader) != 0,
                     isTruncated:    cg_session_reader_is_truncated(reader) != 0,
                     shotCount:      shots,

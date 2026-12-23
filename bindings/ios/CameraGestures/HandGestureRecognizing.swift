@@ -24,6 +24,11 @@ import CameraGesturesC
 // MARK: - Configuration
 // --------------------------------------------------------------------------
 
+/// The default parameters, defined only in the C library.
+@usableFromInline
+let coreDefaults = cg_recognizer_default_config()
+
+/// The energy thresholds are in hand sizes per second.
 public struct MotionGateConfig {
     public let tOpen:      Float
     public let kOpenMs:    TimeInterval
@@ -31,11 +36,11 @@ public struct MotionGateConfig {
     public let kCloseMs:   TimeInterval
     public let cooldownMs: TimeInterval
 
-    public init(tOpen:      Float        = 1.0,
-                kOpenMs:    TimeInterval = 33.0,
-                tClose:     Float        = 0.5,
-                kCloseMs:   TimeInterval = 200.0,
-                cooldownMs: TimeInterval = 1000.0) {
+    public init(tOpen:      Float        = coreDefaults.motion_gate.t_open,
+                kOpenMs:    TimeInterval = coreDefaults.motion_gate.k_open_ms,
+                tClose:     Float        = coreDefaults.motion_gate.t_close,
+                kCloseMs:   TimeInterval = coreDefaults.motion_gate.k_close_ms,
+                cooldownMs: TimeInterval = coreDefaults.motion_gate.cooldown_ms) {
         self.tOpen      = tOpen
         self.kOpenMs    = kOpenMs
         self.tClose     = tClose
@@ -55,13 +60,13 @@ public struct HoldsConfig {
     public let tauPoseConfidence:  Float
     public let tauPhase3Confidence: Float
 
-    public init(tHold:              Float        = 2.10,
-                kHoldMs:            TimeInterval = 100,
-                smoothKMs:          TimeInterval = 100,
-                tCommitMs:          TimeInterval = 300,
-                tMinBufferMs:       TimeInterval = 200,
-                tauPoseConfidence:  Float        = 0.6,
-                tauPhase3Confidence: Float       = 0.7) {
+    public init(tHold:              Float        = coreDefaults.holds.t_hold,
+                kHoldMs:            TimeInterval = coreDefaults.holds.k_hold_ms,
+                smoothKMs:          TimeInterval = coreDefaults.holds.smooth_k_ms,
+                tCommitMs:          TimeInterval = coreDefaults.holds.t_commit_ms,
+                tMinBufferMs:       TimeInterval = coreDefaults.holds.t_min_buffer_ms,
+                tauPoseConfidence:  Float        = coreDefaults.holds.tau_pose_confidence,
+                tauPhase3Confidence: Float       = coreDefaults.holds.tau_phase3_confidence) {
         self.tHold              = tHold
         self.kHoldMs            = kHoldMs
         self.smoothKMs          = smoothKMs
@@ -78,7 +83,8 @@ public struct HandGestureRecognizingConfig {
     public let handsRecognizingConfig: HandsRecognizingConfig
     public let gestureModelConfig:     GestureModelConfig
     public let enableRealTimeProcessing: Bool
-    public let gestureBufferSize:      Int
+    /// The longest cycle, counted from the shot that opened the gate.
+    public let gestureBufferMs:        TimeInterval
     public let confidenceThreshold:    Float
     public let motionGateConfig:       MotionGateConfig?
     public let holdsConfig:            HoldsConfig?
@@ -87,15 +93,15 @@ public struct HandGestureRecognizingConfig {
     public init(handsRecognizingConfig: HandsRecognizingConfig = .defaultConfig,
                 gestureModelConfig:     GestureModelConfig     = .defaultConfig,
                 enableRealTimeProcessing: Bool = true,
-                gestureBufferSize:      Int   = 30,
-                confidenceThreshold:    Float = 0.7,
+                gestureBufferMs:        TimeInterval = coreDefaults.gesture_buffer_ms,
+                confidenceThreshold:    Float = coreDefaults.confidence_threshold,
                 motionGateConfig:       MotionGateConfig? = nil,
                 holdsConfig:            HoldsConfig?      = nil,
                 retainLandmarksForReview: Bool = false) {
         self.handsRecognizingConfig    = handsRecognizingConfig
         self.gestureModelConfig        = gestureModelConfig
         self.enableRealTimeProcessing  = enableRealTimeProcessing
-        self.gestureBufferSize         = gestureBufferSize
+        self.gestureBufferMs           = gestureBufferMs
         self.confidenceThreshold       = confidenceThreshold
         self.motionGateConfig          = motionGateConfig
         self.holdsConfig               = holdsConfig
@@ -481,9 +487,9 @@ public class HandGestureRecognizing {
 
     /// Cadence of the landmark path since recognition last started.
     ///
-    /// The gate's motion energy is a per-frame delta with no `dt`
-    /// normalisation, so a drop in this rate makes the gate more
-    /// trigger-happy. Use it to compare a build against a known baseline.
+    /// Motion energy is per second, but a drop in this rate still leaves the
+    /// gate and Phase 3 fewer shots to decide on. Use it to compare a build
+    /// against a known baseline.
     public func getFrameRateStats() -> FrameRateStats { handsRecognizer.getFrameRateStats() }
 
     /// Restarts the cadence measurement window without restarting the camera.
@@ -567,9 +573,9 @@ public class HandGestureRecognizing {
         #endif
         if let old = recognizerRef { cg_recognizer_destroy(old); recognizerRef = nil }
 
-        var c = cg_recognizer_default_config()
+        var c = coreDefaults
         c.gate_enabled        = config.motionGateConfig != nil ? 1 : 0
-        c.gesture_buffer_size = Int32(config.gestureBufferSize)
+        c.gesture_buffer_ms   = config.gestureBufferMs
         c.confidence_threshold = config.confidenceThreshold
 
         if let mg = config.motionGateConfig {
@@ -672,7 +678,7 @@ public class HandGestureRecognizing {
                 : frame.hands.map { ($0.shot, Int32($0.slot), Int32($0.mediaPipeIndex)) }
             for entry in shots {
                 self.recentHandshots.append(entry.shot)
-                if self.recentHandshots.count > self.config.gestureBufferSize {
+                if self.recentHandshots.count > 30 { // only for the stats
                     self.recentHandshots.removeFirst()
                 }
             }

@@ -19,6 +19,9 @@
 //              <handfilm.json> [<handfilm.json> ...]
 //   replay_rig --replay <bundle.cgsession>
 //              [--model <tflite> --gesture-ids <json>] [--pose-model <tflite> --pose-manifest <json>]
+//   replay_rig --convert <old.cgsession> --out <new.cgsession>
+//              [--model <tflite> --gesture-ids <json>] [--pose-model <tflite> --pose-manifest <json>]
+//              [--config <overrides.json>] [--drop keep_1_of_2|keep_2_of_3|random_25]
 //   replay_rig --track <bundle.cgsession> [<bundle.cgsession> ...]
 //
 // Output format (JSON Lines):
@@ -64,6 +67,24 @@
 //   diverges, 7 = the models differ from the recording (divergence is then
 //   expected), 2 = the replay could not run.
 //
+// --convert runs a recorded session through this library and writes the result
+//   as a session of the current format version. It reads outdated versions too.
+//   - Shot times are computed again from the PTS, as the first shot's time plus
+//     the difference in PTS. A session without PTS is refused.
+//   - The energy thresholds, the run durations and the buffer limit are the
+//     library's defaults. All other settings are the recorded ones. --config
+//     overrides any of them, in the layout of "config" in manifest.json, e.g.
+//     {"motion_gate": {"t_open": 20}, "gesture_buffer_ms": 1500}.
+//   - Binding events are kept, at the same place between the shots around them,
+//     except cooldown and suppressed gesture events, which describe gestures of
+//     the old rules. The recorder writes its own capture_degraded events again.
+//   - The video is copied. The manifest names the original in
+//     provenance.extra.converted_from.
+//   - --drop removes whole frames before the hands get their slots, to compare
+//     frame rates on the same movement. random_25 has a fixed seed.
+//   A session recorded with models needs models. Different ones give a warning.
+//   Exit status: 0 = converted, 2 = not converted.
+//
 // Every feed gives its hands slots the way the binding does: shots with the
 //   same timestamp are one frame, and its present hands go to the hand tracker
 //   together. A film that repeats a timestamp therefore counts as two hands.
@@ -86,6 +107,7 @@
 //        <expected_output.jsonl>
 
 #include "CameraGestures/CameraGestures.h"
+#include "SessionConvert.hpp"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <iostream>
@@ -157,6 +179,10 @@ struct Args {
     std::string              session_path;
     bool                     pair_tracks    = false;
     std::string              replay_path;
+    std::string              convert_path;
+    std::string              out_path;
+    std::string              config_path;
+    std::string              drop;
     bool                     track          = false;
     std::vector<std::string> film_paths;
 };
@@ -301,6 +327,16 @@ static std::string base_name(const std::string& path) {
     return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
+static cg_session_model_files model_files(const Args& a) {
+    auto opt = [](const std::string& s) { return s.empty() ? nullptr : s.c_str(); };
+    cg_session_model_files files{};
+    files.gesture_model = opt(a.model_path);
+    files.gesture_ids   = opt(a.gesture_ids_path);
+    files.pose_model    = opt(a.pose_model_path);
+    files.pose_manifest = opt(a.pose_manifest_path);
+    return files;
+}
+
 // Creates and starts the recorder; the manifest carries the rig's model files,
 // the recognizer config, and the film list.
 static cg_session_recorder_ref start_session(const Args& a, cg_recognizer_ref rec) {
@@ -326,12 +362,7 @@ static cg_session_recorder_ref start_session(const Args& a, cg_recognizer_ref re
     prov.extra       = extra;
     prov.n_extra     = 4;
 
-    auto opt = [](const std::string& s) { return s.empty() ? nullptr : s.c_str(); };
-    cg_session_model_files files{};
-    files.gesture_model = opt(a.model_path);
-    files.gesture_ids   = opt(a.gesture_ids_path);
-    files.pose_model    = opt(a.pose_model_path);
-    files.pose_manifest = opt(a.pose_manifest_path);
+    const cg_session_model_files files = model_files(a);
 
     if (!cg_session_recorder_start(r, rec, &prov, &files)) {
         std::cerr << "Cannot start session: " << cg_session_recorder_last_error(r) << "\n";
@@ -456,12 +487,7 @@ static int run_replay(const Args& a) {
         std::cerr << "Cannot open session: " << err << "\n";
         return 2;
     }
-    auto opt = [](const std::string& s) { return s.empty() ? nullptr : s.c_str(); };
-    cg_session_model_files files{};
-    files.gesture_model = opt(a.model_path);
-    files.gesture_ids   = opt(a.gesture_ids_path);
-    files.pose_model    = opt(a.pose_model_path);
-    files.pose_manifest = opt(a.pose_manifest_path);
+    const cg_session_model_files files = model_files(a);
     cg_session_replay_ref rp = cg_session_replay_run(rd, &files, err, sizeof(err));
     if (!rp) {
         std::cerr << "Replay failed: " << err << "\n";
@@ -507,6 +533,46 @@ static int run_replay(const Args& a) {
     cg_session_reader_close(rd);
     if (mismatch) return 7;
     return n_div == 0 ? 0 : 6;
+}
+
+// ---------------------------------------------------------------------------
+// --convert
+// ---------------------------------------------------------------------------
+
+static int run_convert(const Args& a) {
+    ConvertOptions o;
+    o.in     = a.convert_path;
+    o.out    = a.out_path;
+    o.models = model_files(a);
+    if (o.out.empty()) {
+        std::cerr << "--convert needs --out\n";
+        return 2;
+    }
+    if      (a.drop == "keep_1_of_2") o.drop = FrameDrop::keep_1_of_2;
+    else if (a.drop == "keep_2_of_3") o.drop = FrameDrop::keep_2_of_3;
+    else if (a.drop == "random_25")   o.drop = FrameDrop::random_25;
+    else if (!a.drop.empty()) {
+        std::cerr << "Unknown --drop: " << a.drop << "\n";
+        return 2;
+    }
+    if (!a.config_path.empty()) {
+        std::ifstream f(a.config_path);
+        std::stringstream text;
+        text << f.rdbuf();
+        if (!f || text.str().empty()) {
+            std::cerr << "Cannot read --config file: " << a.config_path << "\n";
+            return 2;
+        }
+        o.config_json = text.str();
+    }
+    std::string error, warning;
+    if (!convertSession(o, &error, &warning)) {
+        std::cerr << "Cannot convert " << o.in << ": " << error << "\n";
+        return 2;
+    }
+    if (!warning.empty()) std::cerr << "Warning: " << warning << "\n";
+    std::cerr << "Converted " << o.in << " to " << o.out << "\n";
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -649,6 +715,10 @@ static Args parse_args(int argc, char** argv) {
         else if (arg == "--session-out" && i+1 < argc) { a.session_path = argv[++i]; }
         else if (arg == "--pair-tracks")  { a.pair_tracks = true; }
         else if (arg == "--replay" && i+1 < argc) { a.replay_path = argv[++i]; }
+        else if (arg == "--convert" && i+1 < argc) { a.convert_path = argv[++i]; }
+        else if (arg == "--out" && i+1 < argc)     { a.out_path = argv[++i]; }
+        else if (arg == "--config" && i+1 < argc)  { a.config_path = argv[++i]; }
+        else if (arg == "--drop" && i+1 < argc)    { a.drop = argv[++i]; }
         else if (arg == "--track")        { a.track = true; }
         else if (arg[0] != '-')           { a.film_paths.push_back(arg); }
         else {
@@ -661,6 +731,7 @@ static Args parse_args(int argc, char** argv) {
 int main(int argc, char** argv) {
     Args args = parse_args(argc, argv);
     if (!args.replay_path.empty()) return run_replay(args);
+    if (!args.convert_path.empty()) return run_convert(args);
     if (args.track) return run_track(args.film_paths);
 
     // Exactly one class-list source.
@@ -673,6 +744,8 @@ int main(int argc, char** argv) {
             "                  <film.json>...\n"
             "       replay_rig --replay <bundle.cgsession> [--model <tflite> --gesture-ids <json>]\n"
             "                  [--pose-model <tflite> --pose-manifest <json>]\n"
+            "       replay_rig --convert <old.cgsession> --out <new.cgsession> [models as above]\n"
+            "                  [--config <json>] [--drop keep_1_of_2|keep_2_of_3|random_25]\n"
             "       replay_rig --track <bundle.cgsession>...\n";
         return 1;
     }

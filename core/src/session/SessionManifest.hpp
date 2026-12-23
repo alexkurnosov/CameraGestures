@@ -5,9 +5,9 @@
 // manifest.json and events.jsonl encoding, shared by the recorder and reader
 // so the two cannot drift. Key names follow the C struct field names.
 //
-// manifest.json, format version 1:
+// manifest.json, format version 2:
 //   {
-//     "format": "cgsession", "format_version": 1,
+//     "format": "cgsession", "format_version": 2,
 //     "status": "recording" | "complete",
 //     "library_version": "...", "created_at": <epoch s>, "stopped_at": <epoch s> | null,
 //     "chunk_records": 64,

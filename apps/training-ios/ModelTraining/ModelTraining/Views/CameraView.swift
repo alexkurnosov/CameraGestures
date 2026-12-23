@@ -307,7 +307,7 @@ struct CameraView: View {
                         .foregroundColor(.white)
                     Text("·")
                         .foregroundColor(.white.opacity(0.6))
-                    Text("Buffer: \(gestureRecognizer.gateBufferCounts[slot])/\(gestureRecognizer.gateBufferCap)")
+                    Text("Buffer: \(gestureRecognizer.gateBufferCounts[slot]) shots")
                         .font(.caption)
                         .foregroundColor(.white.opacity(0.85))
                 }
@@ -765,10 +765,10 @@ struct CameraView: View {
     /// Effective handshot rate and inter-frame interval distribution, read
     /// straight off the library's own counters.
     ///
-    /// The motion gate scores energy as a per-frame delta with no `dt`
-    /// normalisation, so a slower or lumpier frame stream opens the gate more
-    /// eagerly. This is the instrument the capture-free baseline is recorded
-    /// with, and the same one a capture-on run is compared against.
+    /// Motion energy is per second, but a slower or lumpier frame stream still
+    /// gives the gate and Phase 3 fewer shots to decide on. This is the
+    /// instrument the capture-free baseline is recorded with, and the same one
+    /// a capture-on run is compared against.
     private var frameCadencePanel: some View {
         let fr = viewModel.frameRateStats
         return VStack(alignment: .leading, spacing: 8) {

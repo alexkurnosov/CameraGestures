@@ -15,7 +15,7 @@ json configToJson(const cg_recognizer_config& c, bool bypass_phase2) {
         {"k_close_ms",  c.motion_gate.k_close_ms},
         {"cooldown_ms", c.motion_gate.cooldown_ms},
     };
-    j["gesture_buffer_size"] = c.gesture_buffer_size;
+    j["gesture_buffer_ms"]   = c.gesture_buffer_ms;
     j["holds_enabled"]       = c.holds_enabled != 0;
     j["holds"] = {
         {"t_hold",                c.holds.t_hold},
@@ -42,7 +42,7 @@ bool configFromJson(const json& j, cg_recognizer_config* c, bool* bypass_phase2)
         out.motion_gate.t_close        = g.at("t_close").get<float>();
         out.motion_gate.k_close_ms     = g.at("k_close_ms").get<double>();
         out.motion_gate.cooldown_ms    = g.at("cooldown_ms").get<double>();
-        out.gesture_buffer_size        = j.at("gesture_buffer_size").get<int>();
+        out.gesture_buffer_ms          = j.at("gesture_buffer_ms").get<double>();
         out.holds_enabled              = j.at("holds_enabled").get<bool>() ? 1 : 0;
         const json& h                  = j.at("holds");
         out.holds.t_hold               = h.at("t_hold").get<float>();

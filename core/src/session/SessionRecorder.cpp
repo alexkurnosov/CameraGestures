@@ -87,8 +87,8 @@ bool writeFileAtomically(const std::string& path, const std::string& content) {
 
 json optionalString(const char* s) { return s ? json(s) : json(nullptr); }
 
-// Capture-degraded check. Motion energy is a per-frame delta with no dt
-// normalisation, so frames arriving further apart make the gate hotter. The
+// Capture-degraded check. Motion energy is per second, so slower frames change
+// it little, but a cycle then holds fewer shots for Phase 3. The
 // limit sits just above a cool phone tracking two hands (mean interval 1.105x
 // nominal, 9.4 % of frames dropped by MediaPipe); 1.15x is 5 % fewer frames
 // than that. Blocks rather than single gaps, because one skipped frame (a

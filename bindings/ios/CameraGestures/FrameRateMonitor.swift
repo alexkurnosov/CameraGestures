@@ -1,9 +1,10 @@
 // Frame-cadence instrumentation for the landmark path.
 //
-// Motion energy is a per-frame delta with no dt normalisation, so the gate's
-// behaviour depends on how fast and how evenly handshots arrive. Anything that
-// steals time from the camera → MediaPipe → pipeline path (session capture, a
-// video writer, thermal throttling) makes the gate measurably hotter.
+// Motion energy is per second, but the pipeline still depends on how fast and
+// how evenly handshots arrive: with fewer shots the gate reacts later and
+// Phase 3 has less to work with. Anything that steals time from the camera →
+// MediaPipe → pipeline path (session capture, a video writer, thermal
+// throttling) can cause that.
 //
 // This monitor is the instrument that measurement is taken with. It lives in
 // the library rather than in an app so that a baseline recorded by one build is

@@ -1,7 +1,7 @@
 /*
  * test_telemetry.cpp — session capture Stage 1: frame telemetry and decision events.
  *
- * Synthetic hand streams with a controlled per-frame motion energy drive the
+ * Synthetic hand streams with a controlled motion energy drive the
  * recognizer through each decision. Phase 2 runs on PoseOverrideForTesting, so
  * no TFLite model is needed and the pose sequence is exact.
  */
@@ -9,7 +9,7 @@
 #include <gtest/gtest.h>
 #include "CameraGestures/HandGestureRecognizing.h"
 #include "HandGestureRecognizing.hpp"
-#include "MotionGate.hpp"
+#include "MotionEnergy.hpp"
 #include <cmath>
 #include <set>
 #include <string>
@@ -21,11 +21,12 @@
 
 namespace {
 
-constexpr double kDt = 0.04; // 25 fps; keeps k_open (33 ms) and k_hold (100 ms) off frame boundaries
+constexpr double kDt = 0.04; // 25 fps; keeps k_open (75 ms) and k_hold (142 ms) off frame boundaries
 
 // A straight "hand": landmark i at (0.5 + 0.01 i, 0.5 + 0.02 i). The wrist (0)
 // and middle MCP (9) fix the normalisation, so shifting every other landmark
-// by `dx` changes MotionGate energy by exactly 19 * |dx| / scale.
+// by `dx` moves the normalised hand by a
+// distance of exactly 19 * |dx| / scale.
 cg_handshot poseShot(double t, float dx) {
     cg_handshot s{};
     s.timestamp  = t;
@@ -46,30 +47,28 @@ cg_handshot absentShot(double t) {
     return s;
 }
 
-// Landmark shift that produces the given per-frame energy between two poses.
-float shiftForEnergy(float energy) {
+// Landmark shift that moves the normalised hand by the given distance.
+float shiftForDistance(float distance) {
     const float scale = std::sqrt(0.09f * 0.09f + 0.18f * 0.18f);
-    return energy * scale / 19.0f;
+    return distance * scale / 19.0f;
 }
 
-// Builds a stream frame by frame; oscillating between two poses holds the
-// per-frame energy constant.
+// Builds a stream frame by frame; moving on in one direction at a constant
+// speed holds the energy (per second) constant.
 struct Stream {
     std::vector<cg_handshot> shots;
     double t    = 1000.0;
-    bool   flip = false;
     float  dx   = 0.0f; // the last pose's shift
 
     Stream& move(int frames, float energy) {
         for (int i = 0; i < frames; ++i) {
-            flip = !flip;
-            dx   = flip ? shiftForEnergy(energy) : 0.0f;
+            dx += shiftForDistance(energy * static_cast<float>(kDt));
             shots.push_back(poseShot(t, dx));
             t += kDt;
         }
         return *this;
     }
-    Stream& still(int frames) { // repeats the last pose: zero energy
+    Stream& still(int frames) { // repeats the last pose
         for (int i = 0; i < frames; ++i) {
             shots.push_back(poseShot(t, dx));
             t += kDt;
@@ -111,15 +110,16 @@ void run(HandGestureRecognizing& r, const std::vector<cg_handshot>& shots) {
 }
 
 HandGestureRecognizingConfig gateConfig() {
-    HandGestureRecognizingConfig cfg;
-    cfg.gate_enabled = true;
-    return cfg;
+    cg_recognizer_config cfg = cg_recognizer_default_config();
+    cfg.gate_enabled = 1;
+    return toCppConfig(cfg);
 }
 
 HandGestureRecognizingConfig holdsConfig() {
-    auto cfg  = gateConfig();
-    cfg.holds = HoldsConfig{};
-    return cfg;
+    cg_recognizer_config cfg = cg_recognizer_default_config();
+    cfg.gate_enabled  = 1;
+    cfg.holds_enabled = 1;
+    return toCppConfig(cfg);
 }
 
 // Two regular poses. Pose 1 completes gesture "a" with nothing longer, so a
@@ -160,7 +160,7 @@ TEST(FrameTelemetry, OneRowPerShotThroughCApi) {
         }, &rows);
 
     Stream s;
-    s.move(40, 3.0f).still(20).absent(5).move(35, 1.2f); // 100 shots, gate opens and closes
+    s.move(40, 60.0f).still(20).absent(5).move(35, 30.0f); // 100 shots, gate opens and closes
     ASSERT_EQ(s.shots.size(), 100u);
     for (const auto& shot : s.shots) {
         cg_recognizer_process_shot(rec, &shot, shot.is_absent ? -1 : 0);
@@ -183,27 +183,27 @@ TEST(FrameTelemetry, OneRowPerShotThroughCApi) {
 }
 
 // ---------------------------------------------------------------------------
-// Raw energy is MotionGate's own value
+// Raw energy is the value the gate used
 // ---------------------------------------------------------------------------
 
-TEST(FrameTelemetry, RawEnergyMatchesMotionGateEnergy) {
+TEST(FrameTelemetry, RawEnergyIsDistanceOverTime) {
     HandGestureRecognizing r(gateConfig());
     Recorder rec;
     rec.attach(r);
 
     cg_handshot a = poseShot(10.0, 0.0f);
-    cg_handshot b = poseShot(10.04, 0.013f);
+    cg_handshot b = poseShot(10.08, 0.013f);
     b.landmarks[4].y += 0.02f; // not just a uniform shift
     r.processShot(a, 0);
     r.processShot(b, 0);
 
     ASSERT_EQ(rec.rows.size(), 2u);
-    EXPECT_EQ(rec.rows[0].raw_energy_valid, 0); // no previous frame: the gate used 0
+    EXPECT_EQ(rec.rows[0].raw_energy_valid, 0); // no earlier frame to compare with
     EXPECT_EQ(rec.rows[0].raw_energy, 0.0f);
     EXPECT_EQ(rec.rows[1].raw_energy_valid, 1);
-    const float expected = MotionGate::energy(MotionGate::normalize(b), MotionGate::normalize(a));
-    EXPECT_GT(expected, 0.0f);
-    EXPECT_EQ(rec.rows[1].raw_energy, expected);
+    const float distance = MotionEnergy::distance(MotionEnergy::normalize(b), MotionEnergy::normalize(a));
+    EXPECT_GT(distance, 0.0f);
+    EXPECT_FLOAT_EQ(rec.rows[1].raw_energy, static_cast<float>(distance / (10.08 - 10.0)));
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +217,7 @@ TEST(FrameTelemetry, SmoothedEnergyAbsentWhileGateClosed) {
     rec.attach(r);
 
     Stream s;
-    s.move(60, 0.8f).still(20); // below t_open: the gate never opens
+    s.move(60, 14.0f).still(20); // below t_open: the gate never opens
     run(r, s.shots);
 
     ASSERT_EQ(rec.rows.size(), s.shots.size());
@@ -235,7 +235,7 @@ TEST(FrameTelemetry, SmoothedEnergyAbsentWithoutPoseModel) {
     rec.attach(r);
 
     Stream s;
-    s.move(20, 3.0f);
+    s.move(20, 60.0f);
     run(r, s.shots);
 
     int open_rows = 0;
@@ -256,7 +256,7 @@ TEST(FrameTelemetry, SmoothedEnergyPresentWhileGateOpenWithPoseModel) {
     rec.attach(r);
 
     Stream s;
-    s.move(12, 3.0f);
+    s.move(12, 60.0f);
     run(r, s.shots);
 
     int valid = 0;
@@ -288,17 +288,17 @@ std::vector<Recorder::Event> cycleEnds(HandGestureRecognizingConfig cfg,
 
 TEST(DecisionEvents, CycleEndReasonsAreDistinct) {
     Stream absent_end;
-    absent_end.move(10, 3.0f).absent(7); // past the 200 ms lost-hand limit
+    absent_end.move(10, 60.0f).absent(7); // past the 200 ms lost-hand limit
     auto a = cycleEnds(gateConfig(), absent_end.shots);
 
     Stream low_energy_end;
-    low_energy_end.move(10, 3.0f).still(10);
+    low_energy_end.move(10, 60.0f).still(10);
     auto b = cycleEnds(gateConfig(), low_energy_end.shots);
 
     auto capped = gateConfig();
-    capped.gesture_buffer_size = 5;
+    capped.gesture_buffer_ms = 200.0;
     Stream cap_end;
-    cap_end.move(12, 3.0f);
+    cap_end.move(12, 60.0f);
     auto c = cycleEnds(capped, cap_end.shots);
 
     ASSERT_EQ(a.size(), 1u);
@@ -325,14 +325,14 @@ TEST(DecisionEvents, CycleEndReasonsAreDistinct) {
 namespace {
 
 // Moderate motion: opens the gate (> t_open), keeps it open (> t_close), and
-// smooths below t_hold, so a hold completes ~120 ms after the gate opens —
-// well inside T_min_buffer (200 ms).
+// smooths below t_hold, so a hold completes 160 ms after the gate opens,
+// inside T_min_buffer (200 ms).
 std::vector<Recorder::Event> commitsFor(int pose_id, Recorder& rec) {
     HandGestureRecognizing r(holdsConfig());
     r.setPoseOverrideForTesting(fakePoseModel(pose_id));
     rec.attach(r);
     Stream s;
-    s.move(25, 1.2f);
+    s.move(25, 30.0f);
     run(r, s.shots);
     return rec.ofKind(CG_EVENT_COMMIT_FIRED);
 }
@@ -415,11 +415,11 @@ void runTwoHands(HandGestureRecognizing& r, const Stream& a, const Stream& b) {
     }
 }
 
-// The same still hand with a different shape: the energy between it and a
-// Stream's hand is far above t_open.
+// The same still hand with a different shape: a change between it and a
+// Stream's hand within a frame or two is far above t_open.
 Stream otherStillHand(int frames) {
     Stream s;
-    s.dx = shiftForEnergy(5.0f);
+    s.dx = shiftForDistance(5.0f);
     s.still(frames);
     return s;
 }
@@ -442,9 +442,9 @@ TEST(TwoHands, StillHandsKeepBothGatesClosed) {
     HandGestureRecognizing one(gateConfig());
     Recorder rec_one;
     rec_one.attach(one);
+    // (Two frames of each, because energy looks two frames back at 25 fps.)
     for (size_t i = 0; i < a.shots.size(); ++i) {
-        one.processShot(a.shots[i], 0);
-        one.processShot(b.shots[i], 0);
+        one.processShot(i % 4 < 2 ? a.shots[i] : b.shots[i], 0);
     }
     EXPECT_FALSE(rec_one.ofKind(CG_EVENT_GATE_OPENED).empty());
 }
@@ -453,7 +453,7 @@ TEST(TwoHands, RowsAndEventsCarryTheSlot) {
     Stream a;
     a.still(30);
     Stream b;
-    b.move(30, 3.0f);
+    b.move(30, 60.0f);
 
     HandGestureRecognizing r(gateConfig());
     Recorder rec;
@@ -472,9 +472,9 @@ TEST(TwoHands, RowsAndEventsCarryTheSlot) {
 
 TEST(TwoHands, GapOf150msContinuesTheCycle) {
     Stream s;
-    s.move(10, 3.0f);
+    s.move(10, 60.0f);
     s.t += 0.11; // the next shot comes 150 ms after the last one
-    s.move(10, 3.0f);
+    s.move(10, 60.0f);
 
     HandGestureRecognizing r(gateConfig());
     Recorder rec;
@@ -487,10 +487,10 @@ TEST(TwoHands, GapOf150msContinuesTheCycle) {
 
 TEST(TwoHands, GapOf250msEndsTheCycle) {
     Stream s;
-    s.move(10, 3.0f);
+    s.move(10, 60.0f);
     s.t += 0.21; // the next shot comes 250 ms after the last one
     const double resume = s.t;
-    s.move(10, 3.0f);
+    s.move(10, 60.0f);
 
     HandGestureRecognizing r(gateConfig());
     Recorder rec;
@@ -507,7 +507,7 @@ TEST(TwoHands, GapOf250msEndsTheCycle) {
 
 TEST(TwoHands, AbsentShotsAloneDoNotEndTheCycle) {
     Stream s;
-    s.move(10, 3.0f).absent(4).move(10, 3.0f); // 200 ms between the hand's shots
+    s.move(10, 60.0f).absent(4).move(10, 60.0f); // 200 ms between the hand's shots
 
     HandGestureRecognizing r(gateConfig());
     Recorder rec;
@@ -518,7 +518,7 @@ TEST(TwoHands, AbsentShotsAloneDoNotEndTheCycle) {
 
 TEST(TwoHands, OtherHandsShotEndsALostHandsCycle) {
     Stream a;
-    a.move(10, 3.0f);
+    a.move(10, 60.0f);
     Stream b = otherStillHand(20);
 
     HandGestureRecognizing r(gateConfig());
@@ -541,7 +541,7 @@ TEST(TwoHands, TimerCommitReportsItsHand) {
     Stream a;
     a.still(25);
     Stream b;
-    b.move(25, 1.2f); // as in CommitReportsTheGatingDeadline: a hold on pose 2 starts T_commit
+    b.move(25, 30.0f); // as in CommitReportsTheGatingDeadline: a hold on pose 2 starts T_commit
 
     HandGestureRecognizing r(holdsConfig());
     r.setPoseOverrideForTesting(fakePoseModel(2));

@@ -105,6 +105,10 @@ struct SessionsView: View {
                 Text("Recording")
                     .font(.caption.weight(.semibold))
                     .foregroundColor(.red)
+            } else if session.isOutdated {
+                Text("Outdated format, \(size)")
+                    .font(.caption)
+                    .foregroundColor(.orange)
             } else {
                 Text("\(formatTime(session.duration)), \(size), \(session.shotCount) shots"
                      + (session.isComplete ? "" : ", interrupted"))
@@ -149,7 +153,7 @@ struct SessionsView: View {
         do {
             player = try SessionPlayer(url: session.url, modelFiles: appSettings.sessionModelFiles())
         } catch {
-            errorMessage = "Could not open the session: \(error)"
+            errorMessage = "Could not open the session: \(error.localizedDescription)"
         }
     }
 

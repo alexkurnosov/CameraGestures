@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string>
 
-// On-disk layout of a .cgsession bundle, format version 1. Shared by the
+// On-disk layout of a .cgsession bundle, format version 2 (the same as version 1). Shared by the
 // recorder and the reader; nothing here is public ABI.
 //
 // Every binary stream file:
