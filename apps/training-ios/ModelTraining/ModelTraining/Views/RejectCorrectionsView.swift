@@ -7,6 +7,8 @@ struct RejectCorrectionsView: View {
     @EnvironmentObject var gestureRegistry: GestureRegistry
 
     @StateObject private var vm = RejectCorrectionsViewModel()
+    /// Not observed here: only the player's own views redraw with the playhead.
+    @State private var player = FilmPlayer()
 
     @State private var showingRelabelSheet = false
     @State private var showingDeleteAlert = false
@@ -47,6 +49,10 @@ struct RejectCorrectionsView: View {
         .task {
             await vm.load(phase: nil, using: apiClient)
         }
+        .task(id: vm.currentItem?.id) {
+            player.load(vm.currentFilm)
+        }
+        .onDisappear { player.pause() }
         .sheet(isPresented: $showingRelabelSheet) {
             if let item = vm.currentItem {
                 RelabelSheet(
@@ -72,64 +78,14 @@ struct RejectCorrectionsView: View {
 
     private var skeletonSection: some View {
         VStack(spacing: 8) {
-            ZStack {
-                Color.black.opacity(0.85).cornerRadius(12)
-                HandSkeletonView(points: vm.currentPoints)
-                    .cornerRadius(12)
-                if vm.frameCount == 0 {
-                    Text("No frames").foregroundColor(.secondary)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 260)
-            .padding(.horizontal)
-            .padding(.top, 8)
+            FilmSkeletonPanel(player: player)
+                .padding(.horizontal)
+                .padding(.top, 8)
 
-            playerControls
+            FilmPlayerControls(player: player,
+                               trailing: Text("\(vm.currentIndex + 1) / \(vm.filteredItems.count)"))
                 .padding(.horizontal)
                 .padding(.bottom, 8)
-        }
-    }
-
-    private var playerControls: some View {
-        VStack(spacing: 6) {
-            if vm.frameCount > 1 {
-                Slider(
-                    value: Binding(
-                        get: { Double(vm.currentFrameIndex) },
-                        set: { newValue in
-                            vm.currentFrameIndex = Int(newValue)
-                            if vm.isPlaying { vm.stopPlayback() }
-                        }
-                    ),
-                    in: 0...Double(max(vm.frameCount - 1, 1)),
-                    step: 1
-                )
-            }
-
-            HStack(spacing: 16) {
-                Text("\(vm.currentFrameIndex + 1) / \(max(vm.frameCount, 1))")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
-
-                Spacer()
-
-                Button {
-                    vm.isPlaying ? vm.stopPlayback() : vm.startPlayback()
-                } label: {
-                    Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3)
-                }
-                .disabled(vm.frameCount < 2)
-
-                Spacer()
-
-                Text("\(vm.currentIndex + 1) / \(vm.filteredItems.count)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
-            }
         }
     }
 
@@ -399,14 +355,10 @@ private final class RejectCorrectionsViewModel: ObservableObject {
     @Published var items: [RejectCorrectionResponse] = []
     @Published var phaseFilter: String? = nil
     @Published var currentIndex: Int = 0
-    @Published var currentFrameIndex: Int = 0
-    @Published var isPlaying: Bool = false
     @Published var isLoading: Bool = false
     @Published var isSaving: Bool = false
     @Published var error: String? = nil
 
-    private var playTimer: Timer?
-    private var currentFilm: HandFilm? = nil
     // "pose_N" → sorted gesture IDs that use that cluster
     private(set) var poseGestureMap: [String: [String]] = [:]
 
@@ -417,16 +369,9 @@ private final class RejectCorrectionsViewModel: ObservableObject {
         return filteredItems[currentIndex]
     }
 
-    var frameCount: Int { currentFilm?.frames.count ?? 0 }
-
-    var currentPoints: [Point3D] {
-        guard let film = currentFilm, !film.frames.isEmpty else { return [] }
-        let safe = min(currentFrameIndex, film.frames.count - 1)
-        return film.frames[safe].landmarks
-    }
+    var currentFilm: HandFilm? { currentItem.map { HandFilm(server: $0.handFilm) } }
 
     func load(phase: String?, using client: GestureModelAPIClient) async {
-        stopPlayback()
         isLoading = true
         error = nil
         phaseFilter = phase
@@ -437,8 +382,6 @@ private final class RejectCorrectionsViewModel: ObservableObject {
                 poseGestureMap = buildPoseGestureMap(from: manifest)
             }
             currentIndex = 0
-            currentFrameIndex = 0
-            rebuildFilm()
         } catch {
             self.error = error.localizedDescription
         }
@@ -467,8 +410,6 @@ private final class RejectCorrectionsViewModel: ObservableObject {
             if currentIndex >= total - 1 {
                 currentIndex = max(0, total - 2)
             }
-            currentFrameIndex = 0
-            rebuildFilm()
         } catch {
             self.error = "Delete failed: \(error.localizedDescription)"
         }
@@ -502,42 +443,10 @@ private final class RejectCorrectionsViewModel: ObservableObject {
     }
 
     func goToPrevious() {
-        stopPlayback()
         if currentIndex > 0 { currentIndex -= 1 }
-        currentFrameIndex = 0
-        rebuildFilm()
     }
 
     func goToNext() {
-        stopPlayback()
         if currentIndex < filteredItems.count - 1 { currentIndex += 1 }
-        currentFrameIndex = 0
-        rebuildFilm()
-    }
-
-    func startPlayback() {
-        guard frameCount > 1 else { return }
-        isPlaying = true
-        playTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if self.currentFrameIndex < self.frameCount - 1 {
-                    self.currentFrameIndex += 1
-                } else {
-                    self.stopPlayback()
-                }
-            }
-        }
-    }
-
-    func stopPlayback() {
-        isPlaying = false
-        playTimer?.invalidate()
-        playTimer = nil
-    }
-
-    private func rebuildFilm() {
-        guard let item = currentItem else { currentFilm = nil; return }
-        currentFilm = HandFilm(server: item.handFilm)
     }
 }

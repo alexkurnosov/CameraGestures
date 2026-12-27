@@ -9,6 +9,8 @@ struct HandFilmsView: View {
 
     @StateObject private var playbackManager = FilmPlaybackManager()
     @StateObject private var holdVM = HoldInspectorViewModel()
+    /// Not observed here: only the player's own views redraw with the playhead.
+    @State private var player = FilmPlayer()
 
     @State private var showingRelabelSheet = false
     @State private var showingDeleteAlert = false
@@ -94,10 +96,11 @@ struct HandFilmsView: View {
             playbackManager.configure(dataManager: trainingDataManager)
         }
         .onDisappear {
-            playbackManager.stopPlayback()
+            player.pause()
             holdVM.clear()
         }
         .task(id: playbackManager.currentExample?.id) {
+            player.load(playbackManager.currentFilm)
             guard let film = playbackManager.currentFilm,
                   let filmId = playbackManager.currentExample?.id.uuidString else {
                 holdVM.clear()
@@ -166,115 +169,29 @@ struct HandFilmsView: View {
 
     private var skeletonSection: some View {
         VStack(spacing: 8) {
-            ZStack {
-                Color.black.opacity(0.85)
-                    .cornerRadius(12)
-                HandSkeletonView(points: playbackManager.currentPoints)
-                    .cornerRadius(12)
-
-                if playbackManager.frameCount == 0 {
-                    Text("No frames")
-                        .foregroundColor(.secondary)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: 260)
-            .padding(.horizontal)
-            .padding(.top, 8)
+            FilmSkeletonPanel(player: player)
+                .padding(.horizontal)
+                .padding(.top, 8)
 
             if !holdVM.holds.isEmpty {
-                GeometryReader { geo in
-                    holdTimelineView(in: geo.size.width)
-                }
-                .frame(height: 20)
-                .padding(.horizontal)
+                HoldTimeline(player: player, holds: holdVM.holds)
+                    .frame(height: 20)
+                    .padding(.horizontal)
             }
 
-            playerControls
+            FilmPlayerControls(player: player, trailing: durationText)
                 .padding(.horizontal)
                 .padding(.bottom, 8)
         }
     }
 
-    private func holdTimelineView(in width: CGFloat) -> some View {
-        let n = CGFloat(max(playbackManager.frameCount - 1, 1))
-        return ZStack(alignment: .leading) {
-            Capsule()
-                .fill(Color.gray.opacity(0.2))
-                .frame(height: 6)
-
-            ForEach(holdVM.holds) { hold in
-                let x = width * CGFloat(hold.startFrame) / n
-                let endX = width * CGFloat(hold.endFrame) / n
-                Capsule()
-                    .fill((hold.isEdge ? Color.orange : Color.blue).opacity(0.65))
-                    .frame(width: max(endX - x, 4), height: 6)
-                    .offset(x: x)
-            }
-
-            ForEach(holdVM.holds) { hold in
-                let cx = width * CGFloat(hold.repFrame) / n
-                Circle()
-                    .fill(hold.isEdge ? Color.orange : Color.blue)
-                    .frame(width: 10, height: 10)
-                    .offset(x: cx - 5)
-            }
-
-            let px = min(width * CGFloat(playbackManager.currentFrameIndex) / n, width - 2)
-            RoundedRectangle(cornerRadius: 1)
-                .fill(Color.white.opacity(0.9))
-                .frame(width: 2, height: 16)
-                .offset(x: px)
-        }
-        .frame(height: 20)
-    }
-
-    private var playerControls: some View {
-        VStack(spacing: 6) {
-            if playbackManager.frameCount > 1 {
-                Slider(
-                    value: Binding(
-                        get: { Double(playbackManager.currentFrameIndex) },
-                        set: { newValue in
-                            playbackManager.currentFrameIndex = Int(newValue)
-                            if playbackManager.isPlaying { playbackManager.stopPlayback() }
-                        }
-                    ),
-                    in: 0...Double(max(playbackManager.frameCount - 1, 1)),
-                    step: 1
-                )
-            }
-
-            HStack(spacing: 16) {
-                Text("\(playbackManager.currentFrameIndex + 1) / \(playbackManager.frameCount)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .monospacedDigit()
-
-                Spacer()
-
-                Button {
-                    playbackManager.isPlaying ? playbackManager.stopPlayback() : playbackManager.startPlayback()
-                } label: {
-                    Image(systemName: playbackManager.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3)
-                }
-                .disabled(playbackManager.frameCount < 2)
-
-                Spacer()
-
-                if let film = playbackManager.currentFilm {
-                    VStack(alignment: .trailing, spacing: 1) {
-                        Text(String(format: "%.2fs total", film.gestureDuration))
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Text(String(format: "%.2fs in-view", film.inViewDuration))
-                            .font(.caption2)
-                            .foregroundColor(film.inViewDuration < film.gestureDuration * 0.6 ? .orange : .secondary)
-                    }
-                }
-            }
-        }
+    private var durationText: Text {
+        guard let film = playbackManager.currentFilm else { return Text("") }
+        let shortInView = film.inViewDuration < film.gestureDuration * 0.6
+        return Text(String(format: "%.2fs total\n", film.gestureDuration))
+            + Text(String(format: "%.2fs in-view", film.inViewDuration))
+                .font(.caption2)
+                .foregroundColor(shortInView ? .orange : .secondary)
     }
 
     // MARK: - Bottom Panel
@@ -987,5 +904,53 @@ private struct RelabelSheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Hold Timeline
+
+/// The film's holds above the slider, on the same time axis.
+private struct HoldTimeline: View {
+    @ObservedObject var player: FilmPlayer
+    let holds: [HoldInfo]
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.gray.opacity(0.2))
+                    .frame(height: 6)
+
+                ForEach(holds) { hold in
+                    let start = x(ofFrame: hold.startFrame, width)
+                    Capsule()
+                        .fill((hold.isEdge ? Color.orange : Color.blue).opacity(0.65))
+                        .frame(width: max(x(ofFrame: hold.endFrame, width) - start, 4), height: 6)
+                        .offset(x: start)
+                }
+
+                ForEach(holds) { hold in
+                    Circle()
+                        .fill(hold.isEdge ? Color.orange : Color.blue)
+                        .frame(width: 10, height: 10)
+                        .offset(x: x(ofFrame: hold.repFrame, width) - 5)
+                }
+
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(Color.white.opacity(0.9))
+                    .frame(width: 2, height: 16)
+                    .offset(x: min(x(at: player.time, width), width - 2))
+            }
+            .frame(height: 20)
+        }
+    }
+
+    private func x(ofFrame index: Int, _ width: CGFloat) -> CGFloat {
+        x(at: player.film?.playbackTime(ofFrame: index) ?? 0, width)
+    }
+
+    private func x(at time: TimeInterval, _ width: CGFloat) -> CGFloat {
+        player.duration > 0 ? width * CGFloat(time / player.duration) : 0
     }
 }

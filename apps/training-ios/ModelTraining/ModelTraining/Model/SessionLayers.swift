@@ -4,6 +4,9 @@
 // A whole session is read once. At 56 bytes a row, a 10-minute two-hand session
 // costs about 2 MB, so a moving window like the shots' would save little.
 //
+// Every hand has a gate, a buffer, holds and deadlines of its own, so the marks
+// are kept per hand, by slot. Only the cooldown is shared.
+//
 // Nothing here is recomputed from the shots. The layers show the library's own
 // values, and a value it did not report stays missing.
 
@@ -13,6 +16,15 @@ import Foundation
 import CameraGestures
 
 struct SessionLayers: Sendable {
+
+    /// The rows of one hand and the spans made from them.
+    struct Hand {
+        let slot: Int
+        let rows: [Row]
+        let gateSpans: [Span]
+        let commitWaits: [Span]
+        let minBufferWaits: [Span]
+    }
 
     struct Row {
         let time: TimeInterval
@@ -28,6 +40,7 @@ struct SessionLayers: Sendable {
     }
 
     struct Hold {
+        let hand: Int
         let start: TimeInterval
         let end: TimeInterval
         let poseId: Int
@@ -37,6 +50,7 @@ struct SessionLayers: Sendable {
     }
 
     struct Prediction {
+        let hand: Int
         let time: TimeInterval
         let accepted: Bool
         let restricted: Bool
@@ -48,6 +62,7 @@ struct SessionLayers: Sendable {
     }
 
     struct Note {
+        let hand: Int
         let time: TimeInterval
         let text: String
     }
@@ -59,6 +74,9 @@ struct SessionLayers: Sendable {
     }
 
     struct Suppressed {
+        /// Nil for a replaced gesture in a session recorded before motion energy
+        /// Stage 5: that event had no slot.
+        let hand: Int?
         /// When the gesture was detected, which is what the mark shows. The event
         /// itself is written later, when another gesture replaces this one.
         let detectedAt: TimeInterval
@@ -67,10 +85,10 @@ struct SessionLayers: Sendable {
         let replacedBy: String
     }
 
-    let rows: [Row]
+    /// The hands with telemetry, by slot.
+    let hands: [Hand]
     let config: SessionRecognizerConfig?
 
-    let gateSpans: [Span]
     let cycleEnds: [Note]
     /// Why the gate layer has nothing to show; nil when it has.
     let gateUnavailable: String?
@@ -82,8 +100,6 @@ struct SessionLayers: Sendable {
     let predictions: [Prediction]
     let cycleSkips: [Note]
 
-    let commitWaits: [Span]
-    let minBufferWaits: [Span]
     let commits: [Note]
     let cooldowns: [Cooldown]
     let suppressed: [Suppressed]
@@ -92,15 +108,7 @@ struct SessionLayers: Sendable {
     /// clock. Nil when the reader cannot open the bundle.
     init?(url: URL, start: TimeInterval) {
         guard let reader = try? SessionReader(url: url) else { return nil }
-
-        var sourceRows: [SessionTelemetryRow] = []
-        sourceRows.reserveCapacity(reader.telemetryCount)
-        while sourceRows.count < reader.telemetryCount {
-            let batch = reader.telemetry(from: sourceRows.count, count: 512)
-            if batch.isEmpty { break }
-            sourceRows += batch
-        }
-        self.init(rows: sourceRows, events: reader.events(), config: reader.config,
+        self.init(rows: reader.allTelemetry(), events: reader.events(), config: reader.config,
                   hasPoseModel: reader.hasPoseModel, start: start)
     }
 
@@ -108,17 +116,9 @@ struct SessionLayers: Sendable {
     /// layers have no cooldowns and no suppressed gestures.
     init(rows sourceRows: [SessionTelemetryRow], events: [SessionEvent],
          config: SessionRecognizerConfig?, hasPoseModel: Bool, start: TimeInterval) {
-        rows = sourceRows.map {
-            Row(time: $0.timestamp - start, rawEnergy: $0.rawEnergy, smoothedEnergy: $0.smoothedEnergy,
-                gateOpen: $0.gateOpen, bufferCount: $0.bufferCount)
-        }
         self.config = config
 
-        gateSpans = Self.gateSpans(rows)
-        commitWaits = Self.waits(sourceRows, start: start) { $0.commitDeadline }
-        minBufferWaits = Self.waits(sourceRows, start: start) { $0.minBufferDeadline }
-
-        if rows.isEmpty {
+        if sourceRows.isEmpty {
             gateUnavailable = "no telemetry in this session"
         } else if config?.gateEnabled == false {
             gateUnavailable = "the gate was off"
@@ -128,7 +128,7 @@ struct SessionLayers: Sendable {
 
         // Decided from the values, so a model that failed to load is covered too.
         // The manifest only supplies the reason.
-        if rows.contains(where: { $0.smoothedEnergy != nil }) {
+        if sourceRows.contains(where: { $0.smoothedEnergy != nil }) {
             holdUnavailable = nil
         } else if !hasPoseModel {
             holdUnavailable = "no pose model in this session"
@@ -142,18 +142,43 @@ struct SessionLayers: Sendable {
 
         func relative(_ event: SessionEvent) -> TimeInterval { event.timestamp - start }
         func number(_ event: SessionEvent, _ key: String) -> Double { event.fields[key] as? Double ?? 0 }
+        func hand(_ event: SessionEvent) -> Int { event.fields["slot"] as? Int ?? 0 }
+        func note(_ event: SessionEvent) -> Note {
+            Note(hand: hand(event), time: relative(event), text: event.reason)
+        }
         func text(_ event: SessionEvent, _ key: String) -> String { event.fields[key] as? String ?? "" }
         func flag(_ event: SessionEvent, _ key: String) -> Bool { event.fields[key] as? Bool ?? false }
         func named(_ name: String) -> [SessionEvent] {
             events.filter { $0.name == name }.sorted { $0.timestamp < $1.timestamp }
         }
 
-        cycleEnds = named("cycle_ended").map { Note(time: relative($0), text: $0.reason) }
-        cycleSkips = named("cycle_skipped").map { Note(time: relative($0), text: $0.reason) }
-        commits = named("commit_fired").map { Note(time: relative($0), text: $0.reason) }
+        let cycleEnds = named("cycle_ended").map(note)
+        self.cycleEnds = cycleEnds
+        cycleSkips = named("cycle_skipped").map(note)
+        commits = named("commit_fired").map(note)
+
+        let sessionEnd = (sourceRows.last?.timestamp ?? start) - start
+        hands = Dictionary(grouping: sourceRows.filter { $0.slot != nil }) { $0.slot! }
+            .sorted { $0.key < $1.key }
+            .map { slot, rows in
+                // A hand that leaves has no more rows, so its cycle ends in the
+                // events only.
+                let ends = cycleEnds.filter { $0.hand == slot }.map(\.time)
+                return Hand(
+                    slot: slot,
+                    rows: rows.map {
+                        Row(time: $0.timestamp - start, rawEnergy: $0.rawEnergy,
+                            smoothedEnergy: $0.smoothedEnergy, gateOpen: $0.gateOpen,
+                            bufferCount: $0.bufferCount)
+                    },
+                    gateSpans: Self.gateSpans(events.filter { hand($0) == slot }, start: start,
+                                              sessionEnd: sessionEnd),
+                    commitWaits: Self.waits(rows, cycleEnds: ends, start: start) { $0.commitDeadline },
+                    minBufferWaits: Self.waits(rows, cycleEnds: ends, start: start) { $0.minBufferDeadline })
+            }
 
         holds = named("hold_completed").map {
-            Hold(start: number($0, "hold_start_time") - start, end: relative($0),
+            Hold(hand: hand($0), start: number($0, "hold_start_time") - start, end: relative($0),
                  poseId: $0.fields["pose_id"] as? Int ?? -1,
                  confidence: Float(number($0, "confidence")),
                  accepted: flag($0, "accepted"), action: $0.reason)
@@ -161,14 +186,15 @@ struct SessionLayers: Sendable {
         predictions = named("phase3_prediction").map {
             let top = text($0, "top_gesture_id")
             let emitted = text($0, "gesture_id")
-            return Prediction(time: relative($0), accepted: flag($0, "accepted"),
+            return Prediction(hand: hand($0), time: relative($0), accepted: flag($0, "accepted"),
                               restricted: flag($0, "restricted"),
                               gestureId: !top.isEmpty ? top : !emitted.isEmpty ? emitted : nil,
                               confidence: Float(number($0, "confidence")),
                               candidates: $0.fields["candidates"] as? [String] ?? [])
         }
         suppressed = named("gesture_suppressed").map {
-            Suppressed(detectedAt: number($0, "detected_at") - start,
+            Suppressed(hand: $0.fields["slot"] as? Int,
+                       detectedAt: number($0, "detected_at") - start,
                        gestureId: text($0, "gesture_id"),
                        confidence: Float(number($0, "confidence")),
                        replacedBy: text($0, "replaced_by"))
@@ -202,34 +228,37 @@ struct SessionLayers: Sendable {
 
     // MARK: - Derived spans
 
-    private static func gateSpans(_ rows: [Row]) -> [Span] {
+    /// The cycles of one hand, from its events in recorded order.
+    private static func gateSpans(_ events: [SessionEvent], start: TimeInterval,
+                                  sessionEnd: TimeInterval) -> [Span] {
         var spans: [Span] = []
         var openedAt: TimeInterval?
-        for row in rows {
-            if row.gateOpen, openedAt == nil {
-                openedAt = row.time
-            } else if !row.gateOpen, let start = openedAt {
-                spans.append(Span(start: start, end: row.time))
+        for event in events {
+            if event.name == "gate_opened" {
+                openedAt = event.timestamp - start
+            } else if event.name == "cycle_ended", let opened = openedAt {
+                spans.append(Span(start: opened, end: event.timestamp - start))
                 openedAt = nil
             }
         }
-        if let start = openedAt, let last = rows.last {
-            spans.append(Span(start: start, end: last.time))
-        }
+        if let opened = openedAt { spans.append(Span(start: opened, end: sessionEnd)) }
         return spans
     }
 
-    /// The times a deadline was pending. A wait ends at its deadline, or at the
-    /// row where the deadline is gone if the cycle ended sooner. A deadline
-    /// already past when it first appears gives a wait of zero length.
-    private static func waits(_ rows: [SessionTelemetryRow], start: TimeInterval,
+    /// The times a deadline of one hand was pending. A wait ends at its deadline,
+    /// at the row where the deadline is gone, or at the end of the cycle,
+    /// whichever comes first. A deadline already past when it first appears gives
+    /// a wait of zero length.
+    private static func waits(_ rows: [SessionTelemetryRow], cycleEnds: [TimeInterval], start: TimeInterval,
                               deadline: (SessionTelemetryRow) -> TimeInterval?) -> [Span] {
         var spans: [Span] = []
         var open: (start: TimeInterval, deadline: TimeInterval)?
         func close(at time: TimeInterval) {
             guard let wait = open else { return }
-            let end = max(wait.start, min(wait.deadline, time))
-            spans.append(Span(start: wait.start - start, end: end - start))
+            let waitStart = wait.start - start
+            var end = min(wait.deadline, time) - start
+            if let cycleEnd = cycleEnds.first(where: { $0 >= waitStart }) { end = min(end, cycleEnd) }
+            spans.append(Span(start: waitStart, end: max(waitStart, end)))
             open = nil
         }
         for row in rows {

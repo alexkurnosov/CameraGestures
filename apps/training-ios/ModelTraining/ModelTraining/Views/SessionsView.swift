@@ -218,8 +218,8 @@ struct SessionPlayerView: View {
             GeometryReader { page in
                 ScrollView {
                     VStack(spacing: 12) {
-                        if player.tracks.count > 1 {
-                            HandPicker(tracks: player.tracks) { player.trackFilter = $0 }
+                        if player.hands.count > 1 {
+                            HandPicker(hands: player.hands) { player.handFilter = $0 }
                                 .equatable()
                         }
 
@@ -231,7 +231,7 @@ struct SessionPlayerView: View {
                             .foregroundColor(.secondary)
 
                         overview
-                            .frame(height: CGFloat(max(player.tracks.count, 1)) * 10)
+                            .frame(height: CGFloat(max(player.hands.count, 1)) * 10)
 
                         Slider(value: Binding(get: { player.time }, set: { player.seek(to: $0) }),
                                in: 0...max(player.duration, 0.001))
@@ -275,7 +275,7 @@ struct SessionPlayerView: View {
             })
             Group {
                 if shots.isEmpty, player.videoState != .showing {
-                    Text(player.tracks.isEmpty ? "No hand in this session" : "Hand not in view")
+                    Text(player.hands.isEmpty ? "No hand in this session" : "Hand not in view")
                         .foregroundColor(.secondary)
                 }
                 if let note = videoNote {
@@ -293,8 +293,8 @@ struct SessionPlayerView: View {
         .cornerRadius(12)
     }
 
-    /// One band per hand track showing where that hand is in view, with the
-    /// playhead on top. The selected track is highlighted.
+    /// One band per hand showing where that hand is in view, with the playhead on
+    /// top. The selected hand is highlighted.
     private var overview: some View {
         Canvas { context, size in
             let rowHeight = size.height / CGFloat(max(player.overview.count, 1))
@@ -307,7 +307,7 @@ struct SessionPlayerView: View {
                                         width: bucketWidth,
                                         height: rowHeight - 2))
                 }
-                let selected = player.shownTracks.contains(player.tracks[rowIndex])
+                let selected = player.shownHands.contains(player.hands[rowIndex])
                 context.fill(path, with: .color(selected ? .blue : .gray.opacity(0.5)))
             }
             if player.duration > 0 {
@@ -331,14 +331,14 @@ struct SessionPlayerView: View {
         }
     }
 
-    /// Each shown hand's track and MediaPipe's label for it, e.g. "Hand 0: left".
-    private func handedness(_ shots: [(track: Int, shot: HandShot)]) -> String {
+    /// Each shown hand's slot and MediaPipe's label for it, e.g. "Hand 0: left".
+    private func handedness(_ shots: [(hand: Int, shot: HandShot)]) -> String {
         guard !shots.isEmpty else { return " " }
-        return shots.map { hand in
-            switch hand.shot.leftOrRight {
-            case .left:    return "Hand \(hand.track): left"
-            case .right:   return "Hand \(hand.track): right"
-            case .unknown: return "Hand \(hand.track): handedness unknown"
+        return shots.map { hand, shot in
+            switch shot.leftOrRight {
+            case .left:    return "Hand \(hand): left"
+            case .right:   return "Hand \(hand): right"
+            case .unknown: return "Hand \(hand): handedness unknown"
             }
         }.joined(separator: ", ")
     }
@@ -346,25 +346,25 @@ struct SessionPlayerView: View {
 
 // MARK: - Hand picker
 
-/// A view of its own that redraws only when the tracks change. While playing,
+/// A view of its own that redraws only when the hands change. While playing,
 /// the playhead redraws the player many times a second, and a segmented picker
 /// redrawn that often dropped taps.
 private struct HandPicker: View, Equatable {
-    let tracks: [Int]
+    let hands: [Int]
     let onSelect: (Int?) -> Void
 
-    /// The track shown; nil shows every hand.
+    /// The hand shown; nil shows every hand.
     @State private var selection: Int?
 
     static func == (lhs: HandPicker, rhs: HandPicker) -> Bool {
-        lhs.tracks == rhs.tracks
+        lhs.hands == rhs.hands
     }
 
     var body: some View {
         Picker("Hand", selection: $selection) {
             Text("Both").tag(Int?.none)
-            ForEach(tracks, id: \.self) { track in
-                Text("Hand \(track)").tag(Int?.some(track))
+            ForEach(hands, id: \.self) { hand in
+                Text("Hand \(hand)").tag(Int?.some(hand))
             }
         }
         .pickerStyle(.segmented)

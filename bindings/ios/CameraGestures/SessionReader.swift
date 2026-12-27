@@ -37,6 +37,10 @@ public struct SessionRecognizerConfig: Sendable {
 /// library did not compute for this shot is nil, so a gap stays a gap.
 public struct SessionTelemetryRow {
     public let timestamp: TimeInterval
+    /// The shot's track. The n-th row of a track belongs to its n-th shot.
+    public let track: Int
+    /// The slot of the shot's hand; nil for a frame with no hand.
+    public let slot: Int?
     public let rawEnergy: Float?
     public let smoothedEnergy: Float?
     public let gateOpen: Bool
@@ -57,9 +61,9 @@ public struct SessionVideoInfo: Sendable {
     public let rotationDegrees: Int
     /// The stored frames are mirrored relative to the scene.
     public let mirrored: Bool
-    /// Capture timestamp of video time 0. A shot's frame is at video time
-    /// `pts - anchorPTS`.
-    public let anchorPTS: TimeInterval
+    /// Video time 0 on the shot clock. A shot's frame is at video time
+    /// `timestamp - anchorTimestamp`.
+    public let anchorTimestamp: TimeInterval
 }
 
 /// One line of events.jsonl. `fields` is the whole JSON object.
@@ -126,16 +130,6 @@ public final class SessionReader {
         cg_session_reader_find_shot(ref, Int32(track), time)
     }
 
-    /// Timestamp and capture timestamp of up to `count` shots of one track,
-    /// starting at index `first`. The capture timestamp is nil for a shot
-    /// recorded without one.
-    public func shotTimes(track: Int, from first: Int, count: Int)
-        -> [(timestamp: TimeInterval, pts: TimeInterval?)] {
-        var buffer = [cg_session_shot](repeating: cg_session_shot(), count: count)
-        let read = cg_session_reader_read_shots(ref, Int32(track), first, count, &buffer)
-        return buffer.prefix(read).map { ($0.shot.timestamp, $0.has_pts != 0 ? $0.pts : nil) }
-    }
-
     /// Nil when the session has no video, or when no frame reached the video
     /// file, so there is nothing to place shots on.
     public var video: SessionVideoInfo? {
@@ -147,7 +141,7 @@ public final class SessionReader {
                                 width: Int(v.width), height: Int(v.height),
                                 rotationDegrees: Int(v.rotation_degrees),
                                 mirrored: v.mirrored != 0,
-                                anchorPTS: v.anchor_pts)
+                                anchorTimestamp: v.anchor_timestamp)
     }
 
     /// Nil when the session was recorded without a recognizer.
@@ -183,6 +177,18 @@ public final class SessionReader {
         return buffer.prefix(read).map(SessionTelemetryRow.init)
     }
 
+    /// Every telemetry row, in recorded order. About 2 MB for 10 minutes.
+    public func allTelemetry() -> [SessionTelemetryRow] {
+        var rows: [SessionTelemetryRow] = []
+        rows.reserveCapacity(telemetryCount)
+        while rows.count < telemetryCount {
+            let batch = telemetry(from: rows.count, count: 512)
+            if batch.isEmpty { break }
+            rows += batch
+        }
+        return rows
+    }
+
     /// Every event of the session, in recorded order.
     public func events() -> [SessionEvent] {
         (0..<cg_session_reader_event_count(ref)).compactMap { i in
@@ -196,6 +202,8 @@ public final class SessionReader {
 extension SessionTelemetryRow {
     init(_ r: cg_frame_telemetry) {
         self.init(timestamp: r.timestamp,
+                  track: Int(r.track_index),
+                  slot: r.slot >= 0 ? Int(r.slot) : nil,
                   rawEnergy: r.raw_energy_valid != 0 ? r.raw_energy : nil,
                   smoothedEnergy: r.smoothed_energy_valid != 0 ? r.smoothed_energy : nil,
                   gateOpen: r.gate_open != 0,

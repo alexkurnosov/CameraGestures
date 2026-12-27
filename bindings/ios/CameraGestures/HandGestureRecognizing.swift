@@ -748,6 +748,7 @@ public class HandGestureRecognizing {
                     "gesture_id":  suppressed.prediction.gestureId,
                     "confidence":  Double(suppressed.prediction.confidence),
                     "detected_at": suppressed.detectionTimestamp,
+                    "slot":        suppressed.slot,
                     "replaced_by": gesture.prediction.gestureId,
                 ])
             }

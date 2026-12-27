@@ -10,6 +10,10 @@
 // All four charts show the same fixed window centred on the playhead, and
 // dragging on them moves the playhead. In a 10-minute session the slider moves
 // about 1.5 s per point, which is too coarse to land on a gate transition.
+//
+// The hand picker filters the charts. With two hands shown, each hand has its
+// own line colour, and its own half of the height for its bands. The cooldown
+// is shared by both hands, so it is always shown.
 
 #if CG_SESSION_CAPTURE
 
@@ -24,12 +28,15 @@ private enum SessionLayerKind: String, CaseIterable, Identifiable {
 
 /// Colours checked for colour-blind separation as one palette, light and dark.
 private enum LayerColor {
-    static let energy   = dynamic(0x2a78d6, 0x3987e5)
-    static let smoothed = dynamic(0xeb6834, 0xd95926)
+    static let hand0    = dynamic(0x2a78d6, 0x3987e5)
+    static let hand1    = dynamic(0xeb6834, 0xd95926)
     static let gate     = dynamic(0x1baf7a, 0x199e70)
     static let cooldown = dynamic(0xeda100, 0xc98500)
+    static let commitWait = hand0
     static let emitted  = dynamic(0x6250d6, 0x9085e9)
     static let critical = dynamic(0xd03b3b, 0xe66767)
+
+    static func hand(_ slot: Int) -> Color { slot == 0 ? hand0 : hand1 }
 
     private static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
         Color(UIColor { $0.userInterfaceStyle == .dark ? uiColor(dark) : uiColor(light) })
@@ -130,9 +137,8 @@ struct SessionLayersView: View {
                 Text(kind.rawValue)
                     .font(.system(size: 11, weight: .semibold))
                 Spacer(minLength: 0)
-                Text(readout(kind, layers, time))
+                readout(kind, layers, time)
                     .font(.system(size: 11).monospacedDigit())
-                    .foregroundColor(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
             }
@@ -166,78 +172,138 @@ struct SessionLayersView: View {
         }
     }
 
+    // MARK: - Hands
+
+    private func shownHands(_ layers: SessionLayers) -> [SessionLayers.Hand] {
+        layers.hands.filter { player.shownHands.contains($0.slot) }
+    }
+
+    private func isShown(_ hand: Int?) -> Bool {
+        hand.map(player.shownHands.contains) ?? true
+    }
+
+    /// The marks tell the hands apart.
+    private var showsTwoHands: Bool { player.shownHands.count > 1 }
+
+    /// "0: " before a mark's text when two hands are shown.
+    private func handPrefix(_ hand: Int) -> String { showsTwoHands ? "\(hand): " : "" }
+
+    /// The part of `height` a hand's bands use: all of it, or its own half.
+    private func band(_ hand: Int, y: CGFloat = 0, height: CGFloat) -> (y: CGFloat, height: CGFloat) {
+        guard showsTwoHands else { return (y, height) }
+        return (y + (hand == 0 ? 0 : height / 2), height / 2)
+    }
+
+    /// The last of a shown hand's items at or before `time`.
+    private func last<T>(_ items: [T], _ time: TimeInterval, hand: (T) -> Int,
+                         by key: (T) -> TimeInterval) -> T? {
+        guard var index = SessionLayers.lastIndex(in: items, atOrBefore: time, by: key) else { return nil }
+        while !player.shownHands.contains(hand(items[index])) {
+            guard index > 0 else { return nil }
+            index -= 1
+        }
+        return items[index]
+    }
+
     // MARK: - Readouts
 
-    /// What the layer says at the playhead, in words.
-    private func readout(_ kind: SessionLayerKind, _ layers: SessionLayers,
-                         _ time: TimeInterval) -> String {
-        let recent: TimeInterval = 1.5
-        let row = SessionLayers.lastIndex(in: layers.rows, atOrBefore: time) { $0.time }
-            .map { layers.rows[$0] }
-
+    /// What the layer says at the playhead, in words. The gate and the hold
+    /// layer speak for each shown hand, in the colour of its line.
+    private func readout(_ kind: SessionLayerKind, _ layers: SessionLayers, _ time: TimeInterval) -> Text {
         switch kind {
-        case .gate:
-            guard layers.gateUnavailable == nil, let row else { return "no data" }
-            var parts = [row.gateOpen ? "open" : "closed",
-                         "energy " + (row.rawEnergy.map { String(format: "%.2f", $0) } ?? "no value"),
-                         "buffer \(row.bufferCount)"]
-            if let end = SessionLayers.lastIndex(in: layers.cycleEnds, atOrBefore: time, by: { $0.time }),
-               time - layers.cycleEnds[end].time < recent {
-                parts.append("ended: \(layers.cycleEnds[end].text)")
+        case .gate where layers.gateUnavailable == nil, .hold where layers.holdUnavailable == nil:
+            let hands = shownHands(layers)
+            if hands.isEmpty { return Text("no data").foregroundColor(.secondary) }
+            return hands.enumerated().reduce(Text("")) { text, item in
+                let (index, hand) = item
+                let words = kind == .gate ? gateReadout(hand, layers, time) : holdReadout(hand, layers, time)
+                return text + Text((index > 0 ? "   " : "") + handPrefix(hand.slot) + words)
+                    .foregroundColor(showsTwoHands ? LayerColor.hand(hand.slot) : .secondary)
             }
-            return parts.joined(separator: ", ")
-
-        case .hold:
-            guard layers.holdUnavailable == nil else { return "no data" }
-            var parts = ["energy " + (row?.smoothedEnergy.map { String(format: "%.2f", $0) } ?? "no value")]
-            if let index = SessionLayers.lastIndex(in: layers.holds, atOrBefore: time, by: { $0.end }) {
-                let hold = layers.holds[index]
-                parts.append("last: \(poseLabel(hold)) \(hold.action)")
-            }
-            return parts.joined(separator: ", ")
-
+        case .gate, .hold:
+            return Text("no data").foregroundColor(.secondary)
         case .phase3:
-            let prediction = SessionLayers.lastIndex(in: layers.predictions, atOrBefore: time) { $0.time }
-                .map { layers.predictions[$0] }
-            let skip = SessionLayers.lastIndex(in: layers.cycleSkips, atOrBefore: time) { $0.time }
-                .map { layers.cycleSkips[$0] }
-            if let skip, skip.time > prediction?.time ?? -.infinity {
-                return "skipped: \(skip.text)"
-            }
-            guard let prediction else { return "none yet" }
-            let path = prediction.restricted
-                ? "masked [\(prediction.candidates.joined(separator: ", "))]" : "unrestricted"
-            let result: String
-            if prediction.accepted {
-                result = String(format: "%@ %.2f", prediction.gestureId ?? "?", prediction.confidence)
-            } else if let best = prediction.gestureId {
-                result = String(format: "rejected: %@ %.2f", best, prediction.confidence)
-            } else {
-                result = "rejected, confidence not recorded"
-            }
-            return "\(result), \(path)"
-
+            return Text(phase3Readout(layers, time)).foregroundColor(.secondary)
         case .commit:
-            var parts: [String] = []
-            if let index = SessionLayers.lastIndex(in: layers.cooldowns, atOrBefore: time, by: { $0.start }),
-               time < layers.cooldowns[index].end {
-                parts.append("cooldown (\(layers.cooldowns[index].gestureId))")
-            }
-            if let index = SessionLayers.lastIndex(in: layers.suppressed, atOrBefore: time, by: { $0.detectedAt }),
-               time - layers.suppressed[index].detectedAt < recent {
-                let gesture = layers.suppressed[index]
-                parts.append(gesture.replacedBy.isEmpty
-                    ? String(format: "suppressed %@ %.2f from the other hand",
-                             gesture.gestureId, gesture.confidence)
-                    : String(format: "suppressed %@ %.2f, replaced by %@",
-                             gesture.gestureId, gesture.confidence, gesture.replacedBy))
-            }
-            if let index = SessionLayers.lastIndex(in: layers.commits, atOrBefore: time, by: { $0.time }),
-               time - layers.commits[index].time < recent {
-                parts.append("fired: \(layers.commits[index].text)")
-            }
-            return parts.isEmpty ? "nothing pending" : parts.joined(separator: ", ")
+            return Text(commitReadout(layers, time)).foregroundColor(.secondary)
         }
+    }
+
+    private static let recent: TimeInterval = 1.5
+
+    /// The hand's row at the playhead; nil when the hand is not in view.
+    private func currentRow(_ hand: SessionLayers.Hand, _ time: TimeInterval) -> SessionLayers.Row? {
+        SessionLayers.lastIndex(in: hand.rows, atOrBefore: time) { $0.time }
+            .map { hand.rows[$0] }
+            .flatMap { time - $0.time <= SessionPlayer.staleAfter ? $0 : nil }
+    }
+
+    private func energyText(_ energy: Float?) -> String {
+        energy.map { String(format: "%.1f", $0) } ?? "no energy"
+    }
+
+    /// Shorter with two hands, so both fit in the line.
+    private func gateReadout(_ hand: SessionLayers.Hand, _ layers: SessionLayers, _ time: TimeInterval) -> String {
+        guard let row = currentRow(hand, time) else { return "not in view" }
+        let state = row.gateOpen ? "open" : "closed"
+        if showsTwoHands { return "\(state), \(energyText(row.rawEnergy))" }
+        var parts = [state, energyText(row.rawEnergy) + (row.rawEnergy == nil ? "" : " per s"),
+                     "buffer \(row.bufferCount)"]
+        if let end = last(layers.cycleEnds, time, hand: { $0.hand }, by: { $0.time }),
+           time - end.time < Self.recent {
+            parts.append("ended: \(end.text)")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    private func holdReadout(_ hand: SessionLayers.Hand, _ layers: SessionLayers, _ time: TimeInterval) -> String {
+        let energy = energyText(currentRow(hand, time)?.smoothedEnergy)
+        if showsTwoHands { return energy }
+        guard let hold = last(layers.holds, time, hand: { $0.hand }, by: { $0.end }) else { return energy }
+        return "\(energy), last: \(poseLabel(hold)) \(hold.action)"
+    }
+
+    private func phase3Readout(_ layers: SessionLayers, _ time: TimeInterval) -> String {
+        let prediction = last(layers.predictions, time, hand: { $0.hand }, by: { $0.time })
+        if let skip = last(layers.cycleSkips, time, hand: { $0.hand }, by: { $0.time }),
+           skip.time > prediction?.time ?? -.infinity {
+            return "\(handPrefix(skip.hand))skipped: \(skip.text)"
+        }
+        guard let prediction else { return "none yet" }
+        let path = prediction.restricted
+            ? "masked [\(prediction.candidates.joined(separator: ", "))]" : "unrestricted"
+        let result: String
+        if prediction.accepted {
+            result = String(format: "%@ %.2f", prediction.gestureId ?? "?", prediction.confidence)
+        } else if let best = prediction.gestureId {
+            result = String(format: "rejected: %@ %.2f", best, prediction.confidence)
+        } else {
+            result = "rejected, confidence not recorded"
+        }
+        return "\(handPrefix(prediction.hand))\(result), \(path)"
+    }
+
+    private func commitReadout(_ layers: SessionLayers, _ time: TimeInterval) -> String {
+        var parts: [String] = []
+        if let index = SessionLayers.lastIndex(in: layers.cooldowns, atOrBefore: time, by: { $0.start }),
+           time < layers.cooldowns[index].end {
+            parts.append("cooldown (\(layers.cooldowns[index].gestureId))")
+        }
+        if let index = SessionLayers.lastIndex(in: layers.suppressed, atOrBefore: time, by: { $0.detectedAt }),
+           isShown(layers.suppressed[index].hand),
+           time - layers.suppressed[index].detectedAt < Self.recent {
+            let gesture = layers.suppressed[index]
+            parts.append(gesture.replacedBy.isEmpty
+                ? String(format: "suppressed %@ %.2f from the other hand",
+                         gesture.gestureId, gesture.confidence)
+                : String(format: "suppressed %@ %.2f, replaced by %@",
+                         gesture.gestureId, gesture.confidence, gesture.replacedBy))
+        }
+        if let commit = last(layers.commits, time, hand: { $0.hand }, by: { $0.time }),
+           time - commit.time < Self.recent {
+            parts.append("\(handPrefix(commit.hand))fired: \(commit.text)")
+        }
+        return parts.isEmpty ? "nothing pending" : parts.joined(separator: ", ")
     }
 
     private func poseLabel(_ hold: SessionLayers.Hold) -> String {
@@ -252,14 +318,20 @@ struct SessionLayersView: View {
             drawUnavailable(reason, size, &context)
             return
         }
-        for span in layers.gateSpans where scale.isVisible(span.start, span.end) {
-            fill(span.start, span.end, y: 0, height: size.height, LayerColor.gate.opacity(0.28), scale, &context)
+        for hand in shownHands(layers) {
+            let band = band(hand.slot, height: size.height)
+            for span in hand.gateSpans where scale.isVisible(span.start, span.end) {
+                fill(span.start, span.end, y: band.y, height: band.height, LayerColor.gate.opacity(0.28),
+                     scale, &context)
+            }
         }
         if let config = layers.config {
             drawThreshold(config.tOpen, "T_open", labelBelow: false, size, &context)
             drawThreshold(config.tClose, "T_close", labelBelow: true, size, &context)
         }
-        drawEnergy(layers.rows, scale, size, LayerColor.energy, &context) { $0.rawEnergy }
+        for hand in shownHands(layers) {
+            drawEnergy(hand.rows, scale, size, LayerColor.hand(hand.slot), &context) { $0.rawEnergy }
+        }
     }
 
     // MARK: - Hold layer
@@ -271,15 +343,18 @@ struct SessionLayersView: View {
             return
         }
         var labels = LabelRow()
-        for hold in layers.holds where scale.isVisible(hold.start, hold.end) {
-            let color: Color = hold.accepted ? LayerColor.smoothed : .gray
-            fill(hold.start, hold.end, y: 0, height: size.height, color.opacity(0.28), scale, &context)
-            labels.draw(poseLabel(hold), x: scale.x(hold.end), y: size.height - 6, .secondary, size, &context)
+        for hold in layers.holds where isShown(hold.hand) && scale.isVisible(hold.start, hold.end) {
+            let color: Color = hold.accepted ? LayerColor.hand(hold.hand) : .gray
+            let band = band(hold.hand, height: size.height)
+            fill(hold.start, hold.end, y: band.y, height: band.height, color.opacity(0.28), scale, &context)
+            labels.draw(handPrefix(hold.hand) + poseLabel(hold), x: scale.x(hold.end), y: size.height - 6, .secondary, size, &context)
         }
         if let config = layers.config {
             drawThreshold(config.tHold, "T_hold", labelBelow: false, size, &context)
         }
-        drawEnergy(layers.rows, scale, size, LayerColor.smoothed, &context) { $0.smoothedEnergy }
+        for hand in shownHands(layers) {
+            drawEnergy(hand.rows, scale, size, LayerColor.hand(hand.slot), &context) { $0.smoothedEnergy }
+        }
     }
 
     // MARK: - Phase 3 layer
@@ -298,13 +373,14 @@ struct SessionLayersView: View {
             }
         }
 
-        for skip in layers.cycleSkips where scale.isVisible(skip.time, skip.time) {
+        for skip in layers.cycleSkips where isShown(skip.hand) && scale.isVisible(skip.time, skip.time) {
             let x = scale.x(skip.time)
             context.fill(Path(CGRect(x: x - 0.5, y: size.height - 6, width: 1, height: 6)), with: .color(.gray))
         }
 
         var labels = LabelRow()
-        for prediction in layers.predictions where scale.isVisible(prediction.time, prediction.time) {
+        for prediction in layers.predictions
+        where isShown(prediction.hand) && scale.isVisible(prediction.time, prediction.time) {
             let x = scale.x(prediction.time)
             let top = y(prediction.confidence)
             let color: Color = prediction.accepted ? LayerColor.emitted : .gray
@@ -321,7 +397,7 @@ struct SessionLayersView: View {
             let path = prediction.restricted ? "M" : "U"
             let label = prediction.gestureId.map { String(format: "%@ %.2f %@", $0, prediction.confidence, path) }
                 ?? "rejected \(path)"
-            labels.draw(label, x: x, y: max(top, 6), prediction.accepted ? .secondary : .gray, size, &context)
+            labels.draw(handPrefix(prediction.hand) + label, x: x, y: max(top, 6), prediction.accepted ? .secondary : .gray, size, &context)
         }
     }
 
@@ -339,13 +415,19 @@ struct SessionLayersView: View {
         for cooldown in layers.cooldowns where scale.isVisible(cooldown.start, cooldown.end) {
             fill(cooldown.start, cooldown.end, y: 0, height: size.height, LayerColor.cooldown.opacity(0.3), scale, &context)
         }
-        for wait in layers.commitWaits where scale.isVisible(wait.start, wait.end) {
-            fill(wait.start, wait.end, y: 5, height: 6, LayerColor.energy, scale, &context)
+        for hand in shownHands(layers) {
+            let commitBand = band(hand.slot, y: 5, height: 6)
+            for wait in hand.commitWaits where scale.isVisible(wait.start, wait.end) {
+                fill(wait.start, wait.end, y: commitBand.y, height: commitBand.height, LayerColor.commitWait,
+                     scale, &context)
+            }
+            let minBufferBand = band(hand.slot, y: 14, height: 6)
+            for wait in hand.minBufferWaits where scale.isVisible(wait.start, wait.end) {
+                fill(wait.start, wait.end, y: minBufferBand.y, height: minBufferBand.height, LayerColor.emitted,
+                     scale, &context)
+            }
         }
-        for wait in layers.minBufferWaits where scale.isVisible(wait.start, wait.end) {
-            fill(wait.start, wait.end, y: 14, height: 6, LayerColor.emitted, scale, &context)
-        }
-        for commit in layers.commits where scale.isVisible(commit.time, commit.time) {
+        for commit in layers.commits where isShown(commit.hand) && scale.isVisible(commit.time, commit.time) {
             let x = scale.x(commit.time)
             var diamond = Path()
             diamond.move(to: CGPoint(x: x, y: 23))
@@ -353,10 +435,11 @@ struct SessionLayersView: View {
             diamond.addLine(to: CGPoint(x: x, y: 33))
             diamond.addLine(to: CGPoint(x: x - 5, y: 28))
             diamond.closeSubpath()
-            context.fill(diamond, with: .color(.primary))
+            context.fill(diamond, with: .color(showsTwoHands ? LayerColor.hand(commit.hand) : .primary))
         }
         var labels = LabelRow()
-        for gesture in layers.suppressed where scale.isVisible(gesture.detectedAt, gesture.detectedAt) {
+        for gesture in layers.suppressed
+        where isShown(gesture.hand) && scale.isVisible(gesture.detectedAt, gesture.detectedAt) {
             let x = scale.x(gesture.detectedAt)
             let y = size.height - 9
             var cross = Path()
@@ -515,11 +598,11 @@ struct SessionLayersView: View {
         context.stroke(path, with: .color(color), lineWidth: 1.5)
     }
 
-    /// A fixed logarithmic axis from 0.1 to 100. The thresholds sit near 1 and
-    /// two-hand energy near 30, so a linear axis cannot show both, and a fixed
-    /// axis does not jump during playback.
+    /// A fixed logarithmic axis from 1 to 1000 per second. The gate thresholds sit
+    /// near 10 and a fast movement reaches several hundred, so a linear axis cannot
+    /// show both, and a fixed axis does not jump during playback.
     private func energyY(_ energy: Float, _ size: CGSize) -> CGFloat {
-        let position = (log10(max(energy, 0.1)) + 1) / 3
+        let position = log10(max(energy, 1)) / 3
         return size.height - 2 - CGFloat(min(position, 1)) * (size.height - 4)
     }
 

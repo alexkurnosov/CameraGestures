@@ -813,14 +813,6 @@ TEST(SessionFixtures, CommittedBundlesOpenCompleteAndMatchTheirCounts) {
         if (entry.path().extension() != ".cgsession") continue;
         ++bundles;
         SCOPED_TRACE(entry.path().string());
-        // Version 1 until motion energy Stage 5 regenerates the fixtures from
-        // the corpus: they have no PTS, so they cannot be converted.
-        if (cg_session_bundle_format_version(entry.path().c_str()) < CG_SESSION_MIN_FORMAT_VERSION) {
-            char err[512] = "";
-            EXPECT_EQ(cg_session_reader_open(entry.path().c_str(), err, sizeof(err)), nullptr);
-            EXPECT_NE(std::string(err).find("outdated format"), std::string::npos) << err;
-            continue;
-        }
         cg_session_reader_ref rd = openOrFail(entry.path().string());
         ASSERT_NE(rd, nullptr);
         EXPECT_EQ(cg_session_reader_is_complete(rd), 1);
@@ -854,7 +846,7 @@ TEST(SessionFixtures, CommittedBundlesOpenCompleteAndMatchTheirCounts) {
         EXPECT_GE(rejected, 1);
         cg_session_reader_close(rd);
     }
-    EXPECT_GE(bundles, 1);
+    EXPECT_EQ(bundles, 2);
 }
 
 // ---------------------------------------------------------------------------

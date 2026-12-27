@@ -4,12 +4,12 @@
     "bypass_phase2": false,
     "confidence_threshold": 0.699999988079071,
     "gate_enabled": true,
-    "gesture_buffer_size": 30,
+    "gesture_buffer_ms": 1250.0,
     "holds": {
-      "k_hold_ms": 100.0,
+      "k_hold_ms": 145.0,
       "smooth_k_ms": 100.0,
       "t_commit_ms": 300.0,
-      "t_hold": 2.0999999046325684,
+      "t_hold": 52.0,
       "t_min_buffer_ms": 200.0,
       "tau_phase3_confidence": 0.699999988079071,
       "tau_pose_confidence": 0.6000000238418579
@@ -17,22 +17,22 @@
     "holds_enabled": true,
     "motion_gate": {
       "cooldown_ms": 1000.0,
-      "k_close_ms": 200.0,
-      "k_open_ms": 33.0,
-      "t_close": 0.5,
-      "t_open": 1.0
+      "k_close_ms": 310.0,
+      "k_open_ms": 105.0,
+      "t_close": 10.0,
+      "t_open": 11.5
     },
     "retain_landmarks_for_review": false
   },
   "counts": {
-    "events": 140,
+    "events": 134,
     "shots": {
       "-1": 167,
       "0": 438
     },
     "telemetry": 605
   },
-  "created_at": 1794422093.490931,
+  "created_at": 1798238252.705596,
   "files": {
     "events": "events.jsonl",
     "labels": "labels.jsonl",
@@ -40,7 +40,7 @@
     "telemetry": "telemetry.bin"
   },
   "format": "cgsession",
-  "format_version": 1,
+  "format_version": 2,
   "library_version": "0.1.0",
   "model_files": {
     "gesture_ids": {
@@ -85,7 +85,7 @@
     "video": null
   },
   "status": "complete",
-  "stopped_at": 1794422093.517694,
+  "stopped_at": 1798238252.731669,
   "time_range": [
     1776580812.971,
     1776580872.045
