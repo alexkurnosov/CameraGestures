@@ -96,7 +96,8 @@ int cg_gesture_model_classify_restricted(cg_gesture_model_ref  model,
 
 /* Predict the pose cluster for a single HandShot using the pose MLP.
  * pose_id_out     : receives the integer cluster ID.
- * confidence_out  : receives the softmax probability of the winning class.
+ * confidence_out  : receives the confidence, added up over the winning cluster and the
+ *                   other clusters of the same gesture.
  * Returns 1 on success, 0 if pose model not loaded. */
 int cg_gesture_model_predict_pose(cg_gesture_model_ref model,
                                    const cg_handshot*   shot,

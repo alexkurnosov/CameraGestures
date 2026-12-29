@@ -34,6 +34,7 @@ bool GestureModel::loadPoseModel(const std::string& tflite_path,
     // pose_cluster_ids_.size() == model output dim.  Falls back to sortedClusterIds()
     // for pre-class_labels manifests via the fallback in loadFromFile.
     pose_cluster_ids_ = pose_manifest_->class_labels;
+    pose_groups_      = pose_manifest_->poseGroups();
     return true;
 }
 
@@ -155,24 +156,7 @@ int GestureModel::classifyRestricted(cg_handfilm_ref film,
 
 int GestureModel::predictPose(const cg_handshot& shot,
                                int* pose_id_out, float* confidence_out) {
-    if (!pose_backend_.isLoaded() || !pose_manifest_.has_value()) return 0;
-    if (pose_cluster_ids_.empty()) return 0;
-
-    auto pv = preprocessor_.poseVector(shot);
-    std::vector<float> probs;
-    if (!pose_backend_.run(pv, probs)) return 0;
-    if (probs.size() != pose_cluster_ids_.size()) return 0;
-
-    auto it = std::max_element(probs.begin(), probs.end());
-    int  maxIdx   = static_cast<int>(std::distance(probs.begin(), it));
-    float maxProb = *it;
-
-    int clusterId = 0;
-    try { clusterId = std::stoi(pose_cluster_ids_[maxIdx]); } catch(...) { clusterId = maxIdx; }
-
-    if (pose_id_out)     *pose_id_out     = clusterId;
-    if (confidence_out)  *confidence_out  = maxProb;
-    return 1;
+    return predictPoseAllScores(shot, pose_id_out, confidence_out, nullptr, 0, nullptr);
 }
 
 int GestureModel::predictPoseAllScores(const cg_handshot& shot,
@@ -187,15 +171,13 @@ int GestureModel::predictPoseAllScores(const cg_handshot& shot,
     if (!pose_backend_.run(pv, probs)) return 0;
     if (probs.size() != pose_cluster_ids_.size()) return 0;
 
-    auto it = std::max_element(probs.begin(), probs.end());
-    int  maxIdx   = static_cast<int>(std::distance(probs.begin(), it));
-    float maxProb = *it;
+    CgPosePick pick = pickPose(probs, pose_groups_);
 
     int clusterId = 0;
-    try { clusterId = std::stoi(pose_cluster_ids_[maxIdx]); } catch(...) { clusterId = maxIdx; }
+    try { clusterId = std::stoi(pose_cluster_ids_[pick.index]); } catch(...) { clusterId = pick.index; }
 
     if (pose_id_out)     *pose_id_out     = clusterId;
-    if (confidence_out)  *confidence_out  = maxProb;
+    if (confidence_out)  *confidence_out  = pick.confidence;
 
     if (scores_out && scores_capacity > 0) {
         int n = static_cast<int>(std::min(probs.size(),

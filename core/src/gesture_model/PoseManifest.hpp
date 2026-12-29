@@ -45,6 +45,23 @@ struct CgPoseManifest {
     /* Sorted cluster IDs (matches poseClusterIds logic in iOS GestureModel). */
     std::vector<std::string> sortedClusterIds() const;
 
+    /* Output indices of the clusters whose confidence pickPose() adds up: clusters in the
+     * templates of the same gestures. A cluster without a template, e.g. an idle one,
+     * stands alone. */
+    std::vector<std::vector<int>> poseGroups() const;
+
     /* Load from a pose_manifest.json file. Throws std::runtime_error on failure. */
     static CgPoseManifest loadFromFile(const std::string& path);
 };
+
+struct CgPosePick {
+    int   index      = 0;     /* the best cluster of the best group */
+    float confidence = 0.0f;  /* sum over that group */
+};
+
+/* The model predicts clusters, and one gesture can have many. A hold between two clusters
+ * of the same gesture splits its confidence, so neither may reach tau_pose_confidence
+ * although the gesture is certain. So the confidence is added up over the group.
+ * The server does the same in server/ml/pose_confidence.py. Change both together. */
+CgPosePick pickPose(const std::vector<float>& probs,
+                    const std::vector<std::vector<int>>& groups);

@@ -311,6 +311,25 @@ TEST(PoseManifest, ClusterKindAndLabel) {
     EXPECT_EQ(m.clusterLabel(99), "pose_99");                   // missing → default name
 }
 
+TEST(PoseManifest, ConfidenceAddsUpPerGesture) {
+    CgPoseManifest m;
+    m.class_labels      = {"4", "7", "9", "12", "15"};
+    m.gesture_templates = {{"ok", {{4}, {9}}}, {"stop", {{7}}}, {"shared_a", {{12}}}, {"shared_b", {{12}}}};
+
+    // 4 and 9 are ok. 12 belongs to two gestures, and 15 has no template.
+    auto groups = m.poseGroups();
+    EXPECT_EQ(groups, (std::vector<std::vector<int>>{{0, 2}, {1}, {3}, {4}}));
+
+    // stop is the best single cluster, but the two ok clusters have more together.
+    CgPosePick split = pickPose({0.30f, 0.38f, 0.32f, 0.0f, 0.0f}, groups);
+    EXPECT_EQ(split.index, 2);
+    EXPECT_NEAR(split.confidence, 0.62f, 1e-6f);
+
+    CgPosePick single = pickPose({0.1f, 0.1f, 0.1f, 0.0f, 0.7f}, groups);
+    EXPECT_EQ(single.index, 4);
+    EXPECT_NEAR(single.confidence, 0.7f, 1e-6f);
+}
+
 TEST(PoseManifest, MissingFileThrows) {
     EXPECT_THROW(CgPoseManifest::loadFromFile("/nonexistent/path.json"), std::runtime_error);
 }

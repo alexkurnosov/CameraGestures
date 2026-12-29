@@ -71,11 +71,8 @@ typedef struct cg_session_camera_info {
  * saw them, so a landmark's normalised (x, y) is a position in the stored
  * frame. The platform binding writes the file; the recorder only describes it.
  *
- * A frame with capture timestamp `pts` is at video time pts - anchor_pts, and
- * cg_session_shot.pts is on the same clock, so map shots to the video by pts.
- * cg_handshot.timestamp comes from the platform's wall clock, which the system
- * can adjust during a session, so anchor_timestamp places the video only
- * roughly. */
+ * A shot with timestamp `t` is at video time t - anchor_timestamp, because shot
+ * time and capture time differ by a constant within a session. */
 typedef struct cg_session_video_info {
     int32_t has_video;         /* bool; 0 = no video, and the other fields are unset */
     int32_t width;             /* stored frame size in pixels, before rotation */

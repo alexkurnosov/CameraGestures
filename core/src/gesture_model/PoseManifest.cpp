@@ -2,6 +2,8 @@
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <algorithm>
+#include <map>
+#include <set>
 
 using json = nlohmann::json;
 
@@ -34,6 +36,48 @@ std::vector<std::string> CgPoseManifest::sortedClusterIds() const {
         return ia < ib;
     });
     return ids;
+}
+
+std::vector<std::vector<int>> CgPoseManifest::poseGroups() const {
+    std::map<std::string, std::set<std::string>> gestures;  // cluster id → gesture ids
+    for (const auto& [gesture_id, templates] : gesture_templates) {
+        for (const auto& tmpl : templates) {
+            for (int id : tmpl) gestures[std::to_string(id)].insert(gesture_id);
+        }
+    }
+
+    std::vector<std::vector<int>> groups;
+    std::map<std::set<std::string>, size_t> group_of;
+    for (int i = 0; i < static_cast<int>(class_labels.size()); ++i) {
+        auto it = gestures.find(class_labels[i]);
+        if (it == gestures.end()) {
+            groups.push_back({i});
+            continue;
+        }
+        auto [entry, is_new] = group_of.try_emplace(it->second, groups.size());
+        if (is_new) groups.emplace_back();
+        groups[entry->second].push_back(i);
+    }
+    return groups;
+}
+
+CgPosePick pickPose(const std::vector<float>& probs,
+                    const std::vector<std::vector<int>>& groups) {
+    CgPosePick pick;
+    float best_sum = -1.0f;
+    for (const auto& group : groups) {
+        float sum  = 0.0f;
+        int   best = group.front();
+        for (int i : group) {
+            sum += probs[i];
+            if (probs[i] > probs[best]) best = i;
+        }
+        if (sum > best_sum) {
+            best_sum = sum;
+            pick     = {best, sum};
+        }
+    }
+    return pick;
 }
 
 CgPoseManifest CgPoseManifest::loadFromFile(const std::string& path) {

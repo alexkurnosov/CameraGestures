@@ -44,7 +44,8 @@ public:
                            float threshold, cg_gesture_prediction* out);
 
     /* Phase-2: predict pose cluster for a single frame.
-     * pose_id_out: cluster integer ID. Returns 1 on success. */
+     * pose_id_out: cluster integer ID. confidence_out: see pickPose() in PoseManifest.hpp.
+     * Returns 1 on success. */
     int predictPose(const cg_handshot& shot, int* pose_id_out, float* confidence_out);
 
     /* Like predictPose but also fills scores_out[0..n) with softmax probabilities
@@ -73,6 +74,7 @@ private:
     TFLiteBackend                    pose_backend_;
     std::vector<std::string>         gesture_ids_;
     std::vector<std::string>         pose_cluster_ids_;  // sorted numerically
+    std::vector<std::vector<int>>    pose_groups_;       // indices into pose_cluster_ids_
     std::optional<CgPoseManifest>    pose_manifest_;
 
     static constexpr const char* NONE_GESTURE_ID = "_none";
