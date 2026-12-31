@@ -30,6 +30,10 @@ final class CameraPreviewNSView: NSView {
         previewLayer?.removeFromSuperlayer()
         let layer = AVCaptureVideoPreviewLayer(session: session)
         layer.videoGravity = .resizeAspectFill
+        // macOS doesn't mirror the built-in camera by itself. The skeleton
+        // overlay is drawn mirrored too.
+        layer.connection?.automaticallyAdjustsVideoMirroring = false
+        layer.connection?.isVideoMirrored = true
         layer.frame = bounds
         wantsLayer = true
         self.layer?.addSublayer(layer)

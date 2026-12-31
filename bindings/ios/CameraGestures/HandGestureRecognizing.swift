@@ -323,10 +323,6 @@ public class HandGestureRecognizing {
     private var confidenceScores:  [Float]             = []
     private var recentHandshots:   [HandShot]          = []
 
-    // Cooldown (main thread)
-    private var cooldown = CooldownQueue<DetectedGesture>()
-    private var cooldownGen: Int = 0
-
     #if CG_SESSION_CAPTURE
     // Session capture (pipelineQueue only). Non-nil while a session is recorded.
     private var sessionRecorderRef: cg_session_recorder_ref?
@@ -417,8 +413,7 @@ public class HandGestureRecognizing {
     public func stop() {
         guard isRunning else { return }
         currentStatus = .stopping
-        handsRecognizer.stopKeepingClock()
-        stopTimerTick()
+        stopCamera()
         isRunning = false
         currentStatus = .idle
         #if CG_SESSION_CAPTURE
@@ -431,8 +426,7 @@ public class HandGestureRecognizing {
 
     public func pause() {
         guard isRunning else { return }
-        handsRecognizer.stopKeepingClock()
-        stopTimerTick()
+        stopCamera()
         currentStatus = .paused
     }
 
@@ -445,8 +439,7 @@ public class HandGestureRecognizing {
 
     public func pauseForCorrection() {
         guard isRunning else { return }
-        handsRecognizer.stopKeepingClock()
-        stopTimerTick()
+        stopCamera()
         currentStatus = .pausedForCorrection
     }
 
@@ -709,82 +702,25 @@ public class HandGestureRecognizing {
                                         film: cg_handfilm_ref?,
                                         candidateSetSize: Int,
                                         slot: Int) {
-        // Called on pipelineQueue from the C++ callback.
+        // Called on pipelineQueue from the C++ callback, outside a cooldown.
         let t0 = handsRecognizer.now()
         let pred = GesturePrediction(fromCStruct: predPtr.pointee)
         let handfilm = handfilmFromRef(film)
         let handedness = handfilm.frames.first?.leftOrRight ?? .unknown
-        let now = handsRecognizer.now()
         let detected = DetectedGesture(
             prediction:         pred,
             handfilm:           handfilm,
             handedness:         handedness,
-            detectionTimestamp: now,
-            processingLatency:  now - t0,
+            // The gesture may have waited for the end of a cooldown.
+            detectionTimestamp: handfilm.endTime,
+            processingLatency:  handsRecognizer.now() - t0,
             candidateSetSize:   candidateSetSize >= 0 ? candidateSetSize : nil,
             slot:               slot)
 
-        let cooldownSec = (config.motionGateConfig?.cooldownMs ?? 1000) / 1000.0
-        Task { @MainActor [weak self] in
-            self?.emitOrQueueGated(detected, cooldown: cooldownSec)
-        }
+        Task { @MainActor [weak self] in self?.processDetectedGesture(detected) }
     }
 
-    // MARK: - Private: cooldown (MainActor)
-
-    @MainActor
-    private func emitOrQueueGated(_ gesture: DetectedGesture, cooldown duration: TimeInterval) {
-        let now = handsRecognizer.now()
-        switch cooldown.submit(gesture, id: gesture.prediction.gestureId, slot: gesture.slot,
-                               now: now, cooldown: duration) {
-        case .emit:
-            processDetectedGesture(gesture)
-            scheduleCooldownExpiry(after: duration, gesture: gesture)
-        case .queued(let suppressed):
-            // A gesture that was waiting for the window to end is discarded
-            // when another arrives in the same window.
-            if let suppressed {
-                recordSessionEvent("gesture_suppressed", [
-                    "gesture_id":  suppressed.prediction.gestureId,
-                    "confidence":  Double(suppressed.prediction.confidence),
-                    "detected_at": suppressed.detectionTimestamp,
-                    "slot":        suppressed.slot,
-                    "replaced_by": gesture.prediction.gestureId,
-                ])
-            }
-        case .dropped:
-            recordSessionEvent("gesture_suppressed", [
-                "gesture_id":  gesture.prediction.gestureId,
-                "confidence":  Double(gesture.prediction.confidence),
-                "detected_at": gesture.detectionTimestamp,
-                "slot":        gesture.slot,
-                "reason":      "same_gesture_other_hand",
-            ])
-        }
-    }
-
-    @MainActor
-    private func scheduleCooldownExpiry(after duration: TimeInterval, gesture: DetectedGesture) {
-        cooldownGen += 1
-        let gen = cooldownGen
-        recordSessionEvent("cooldown_started", [
-            "duration":   duration,
-            "gesture_id": gesture.prediction.gestureId,
-        ])
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
-            self?.cooldownExpired(generation: gen)
-        }
-    }
-
-    @MainActor
-    private func cooldownExpired(generation: Int) {
-        guard generation == cooldownGen else { return }
-        recordSessionEvent("cooldown_expired")
-        guard let g = cooldown.expire(now: handsRecognizer.now()) else { return }
-        processDetectedGesture(g)
-        scheduleCooldownExpiry(after: cooldown.duration, gesture: g)
-    }
+    // MARK: - Private: reported gestures (MainActor)
 
     @MainActor
     private func processDetectedGesture(_ gesture: DetectedGesture) {
@@ -811,6 +747,17 @@ public class HandGestureRecognizing {
     private func stopTimerTick() {
         timerSource?.cancel()
         timerSource = nil
+    }
+
+    /// Stops the camera and the timers. A gesture that waits for the end of the
+    /// cooldown is dropped, or it would be reported at the next start.
+    private func stopCamera() {
+        handsRecognizer.stopKeepingClock()
+        stopTimerTick()
+        pipelineQueue.async { [weak self] in
+            guard let self, let ref = self.recognizerRef else { return }
+            cg_recognizer_reset_cooldown(ref)
+        }
     }
 
     // MARK: - Private: helpers

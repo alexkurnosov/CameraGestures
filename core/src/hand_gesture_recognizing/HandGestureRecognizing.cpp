@@ -2,6 +2,7 @@
 #include "CameraGestures/Types.h"
 #include <algorithm>
 #include <cassert>
+#include <utility>
 
 namespace {
 
@@ -44,7 +45,7 @@ std::vector<const char*> cStrings(const std::set<std::string>& ids) {
 // ---------------------------------------------------------------------------
 
 HandGestureRecognizing::HandGestureRecognizing(const HandGestureRecognizingConfig& cfg)
-    : config_(cfg) {
+    : config_(cfg), cooldown_(cfg.motion_gate.cooldown_ms / 1000.0) {
     for (int i = 0; i < HandTracker::kSlots; ++i) {
         Hand& hand = hands_[i];
         hand.slot = i;
@@ -122,6 +123,7 @@ void HandGestureRecognizing::processShot(const cg_handshot& shot, int slot) {
 }
 
 bool HandGestureRecognizing::tickTimers(double now) {
+    endCooldownIfOver(now);
     bool fired = false;
     for (auto& hand : hands_) {
         if (!hand.pending_commit) continue;
@@ -531,7 +533,7 @@ void HandGestureRecognizing::recognizeRestricted(
     ev.n_candidates  = static_cast<int>(c_ids.size());
     reportEvent(ev);
 
-    if (ok) emitGesture(slot, film, pred, static_cast<int>(candidates.size()));
+    if (ok) submitGesture(slot, film, pred, static_cast<int>(candidates.size()), now);
 }
 
 void HandGestureRecognizing::recognizeUnrestricted(int slot, cg_handfilm_ref film, double now) {
@@ -553,15 +555,93 @@ void HandGestureRecognizing::recognizeUnrestricted(int slot, cg_handfilm_ref fil
     ev.confidence     = found ? pred.confidence : 0.0f;
     reportEvent(ev);
 
-    if (ok) emitGesture(slot, film, pred, -1);
+    if (ok) submitGesture(slot, film, pred, -1, now);
 }
 
-void HandGestureRecognizing::emitGesture(int slot, cg_handfilm_ref film,
-                                          const cg_gesture_prediction& pred,
-                                          int candidate_set_size) {
+// ---------------------------------------------------------------------------
+// Private — cooldown
+// ---------------------------------------------------------------------------
+
+void HandGestureRecognizing::submitGesture(int slot, cg_handfilm_ref film,
+                                           const cg_gesture_prediction& pred,
+                                           int candidate_set_size, double now) {
+    if (cooldown_.cooldownSec() > 0.0) {
+        endCooldownIfOver(now);
+
+        CooldownQueue::Gesture gesture{pred, {}, candidate_set_size, slot, now};
+        gesture.shots.resize(cg_handfilm_shot_count(film));
+        for (size_t i = 0; i < gesture.shots.size(); ++i) {
+            cg_handfilm_get_shot(film, i, &gesture.shots[i]);
+        }
+        std::optional<CooldownQueue::Gesture> replaced;
+        switch (cooldown_.submit(std::move(gesture), now, &replaced)) {
+        case CooldownQueue::Submission::emit:
+            reportCooldownStarted(pred, slot, now, now);
+            break;
+        case CooldownQueue::Submission::queued:
+            if (replaced) reportSuppressed(*replaced, CG_SUPPRESS_REPLACED, pred.gesture_id, now);
+            return;
+        case CooldownQueue::Submission::dropped:
+            reportSuppressed(gesture, CG_SUPPRESS_OTHER_HAND, "", now);
+            return;
+        }
+    }
+    if (on_gesture) on_gesture({pred, film, candidate_set_size, slot});
+}
+
+void HandGestureRecognizing::endCooldownIfOver(double now) {
+    if (!cooldown_.windowOver(now)) return;
+
+    cg_decision_event ev{};
+    ev.kind       = CG_EVENT_COOLDOWN_EXPIRED;
+    ev.slot       = cooldown_.openerSlot();
+    ev.timestamp  = now;
+    const std::string opener = cooldown_.openerId(); // expire() changes it
+    ev.gesture_id = opener.c_str();
+
+    auto held = cooldown_.expire(now);
+    reportEvent(ev);
+    if (!held) return;
+
+    reportCooldownStarted(held->prediction, held->slot, held->detected_at, now);
     if (!on_gesture) return;
-    DetectedGestureInfo info{pred, film, candidate_set_size, slot};
-    on_gesture(info);
+    cg_handfilm_ref film = makeFilm(held->shots);
+    on_gesture({held->prediction, film, held->candidate_set_size, held->slot});
+    cg_handfilm_destroy(film);
+}
+
+void HandGestureRecognizing::resetCooldown() {
+    if (auto held = cooldown_.reset()) {
+        reportSuppressed(*held, CG_SUPPRESS_COOLDOWN_RESET, "", last_shot_time_);
+    }
+}
+
+void HandGestureRecognizing::reportCooldownStarted(const cg_gesture_prediction& pred, int slot,
+                                                   double detected_at, double now) {
+    cg_decision_event ev{};
+    ev.kind         = CG_EVENT_COOLDOWN_STARTED;
+    ev.slot         = slot;
+    ev.timestamp    = now;
+    ev.gesture_id   = pred.gesture_id;
+    ev.confidence   = pred.confidence;
+    ev.detected_at  = detected_at;
+    ev.cooldown_sec = cooldown_.cooldownSec();
+    reportEvent(ev);
+}
+
+void HandGestureRecognizing::reportSuppressed(const CooldownQueue::Gesture& gesture,
+                                              cg_suppress_reason reason,
+                                              const char* replaced_by, double now) {
+    cg_decision_event ev{};
+    ev.kind        = CG_EVENT_GESTURE_SUPPRESSED;
+    ev.reason      = reason;
+    ev.slot        = gesture.slot;
+    ev.timestamp   = now;
+    ev.gesture_id  = gesture.prediction.gesture_id;
+    ev.confidence  = gesture.prediction.confidence;
+    ev.detected_at = gesture.detected_at;
+    ev.replaced_by = replaced_by;
+    reportEvent(ev);
 }
 
 // ---------------------------------------------------------------------------

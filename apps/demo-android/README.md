@@ -10,6 +10,12 @@ Camera permission → hand landmark detection (MediaPipe) → 3-phase gesture re
 - MediaPipe `hand_landmarker.task` detects hand landmarks per frame
 - `HandGestureRecognizing` (3-phase: MotionGate → HoldDetector → GestureModel) classifies gestures
 - Detected gesture name is shown as a text overlay at the bottom of the screen (clears after 3 s)
+- The bar at the top shows the gate state of each hand and the measured frame rate. The
+  Target FPS choice locks the camera to a rate, or shows an error if the camera can't do it
+- Every decision of the library goes to logcat with its time: `adb logcat -s CameraGestures`
+
+Not tested on a phone since motion energy Stage 7. See "Test the Android binding on a phone"
+in `docs/architecture/follow-ups.md` of the server repo.
 
 ## Build prerequisites
 
@@ -29,12 +35,15 @@ This step requires CMake 3.21+ and the Android NDK.
 
 ### 3 — Copy model assets
 
-Put these two files in `apps/demo-android/app/src/main/assets/`:
+The files of the current model are in `apps/demo-android/app/src/main/assets/`. After a
+retrain, replace all four together. `tools/cg-pull.sh` in the server repo downloads them.
 
-| File | Source |
+| File | What it is |
 |---|---|
-| `gesture_model.tflite` | Latest model from the training server |
-| `gestures.json` | GestureRegistry matching the model |
+| `gesture_model.tflite` | Gesture model |
+| `gesture_ids.json` | Its gesture names, in the model's output order |
+| `pose_model.tflite` | Pose model |
+| `pose_manifest.json` | Its poses and the gesture templates |
 
 `hand_landmarker.task` is bundled automatically from `core/assets/`.
 
@@ -52,7 +61,7 @@ apps/demo-android/
 │   ├── build.gradle.kts
 │   └── src/main/
 │       ├── AndroidManifest.xml
-│       ├── assets/          ← gesture_model.tflite + gestures.json go here
+│       ├── assets/          ← the four model files go here
 │       ├── kotlin/com/cameragestures/demo/
 │       │   ├── MainActivity.kt    (Compose UI: camera preview + gesture overlay)
 │       │   └── GestureViewModel.kt (pipeline lifecycle + state)

@@ -83,6 +83,8 @@ struct SessionLayers: Sendable {
         let gestureId: String
         let confidence: Float
         let replacedBy: String
+        /// It waited for the end of a cooldown when the camera stopped.
+        let isDroppedAtStop: Bool
     }
 
     /// The hands with telemetry, by slot.
@@ -112,8 +114,8 @@ struct SessionLayers: Sendable {
                   hasPoseModel: reader.hasPoseModel, start: start)
     }
 
-    /// Recorded or replayed decisions. A replay has no binding events, so its
-    /// layers have no cooldowns and no suppressed gestures.
+    /// Recorded or replayed decisions. The cooldown events come from the library,
+    /// or from the binding in sessions recorded before motion energy Stage 7.
     init(rows sourceRows: [SessionTelemetryRow], events: [SessionEvent],
          config: SessionRecognizerConfig?, hasPoseModel: Bool, start: TimeInterval) {
         self.config = config
@@ -197,7 +199,8 @@ struct SessionLayers: Sendable {
                        detectedAt: number($0, "detected_at") - start,
                        gestureId: text($0, "gesture_id"),
                        confidence: Float(number($0, "confidence")),
-                       replacedBy: text($0, "replaced_by"))
+                       replacedBy: text($0, "replaced_by"),
+                       isDroppedAtStop: $0.reason == "cooldown_reset")
         }.sorted { $0.detectedAt < $1.detectedAt }
 
         let marks = events.filter { $0.name == "cooldown_started" || $0.name == "cooldown_expired" }

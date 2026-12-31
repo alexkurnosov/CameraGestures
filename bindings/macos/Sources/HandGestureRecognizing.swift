@@ -11,6 +11,7 @@
 
 import Foundation
 import AVFoundation
+import OSLog
 import CameraGesturesC
 
 // MARK: - Re-export types that V1 HandGestureRecognizingFramework exposed
@@ -24,6 +25,11 @@ import CameraGesturesC
 // MARK: - Configuration
 // --------------------------------------------------------------------------
 
+/// The default parameters, defined only in the C library.
+@usableFromInline
+let coreDefaults = cg_recognizer_default_config()
+
+/// The energy thresholds are in hand sizes per second.
 public struct MotionGateConfig {
     public let tOpen:      Float
     public let kOpenMs:    TimeInterval
@@ -31,11 +37,11 @@ public struct MotionGateConfig {
     public let kCloseMs:   TimeInterval
     public let cooldownMs: TimeInterval
 
-    public init(tOpen:      Float        = 1.0,
-                kOpenMs:    TimeInterval = 33.0,
-                tClose:     Float        = 0.5,
-                kCloseMs:   TimeInterval = 200.0,
-                cooldownMs: TimeInterval = 1000.0) {
+    public init(tOpen:      Float        = coreDefaults.motion_gate.t_open,
+                kOpenMs:    TimeInterval = coreDefaults.motion_gate.k_open_ms,
+                tClose:     Float        = coreDefaults.motion_gate.t_close,
+                kCloseMs:   TimeInterval = coreDefaults.motion_gate.k_close_ms,
+                cooldownMs: TimeInterval = coreDefaults.motion_gate.cooldown_ms) {
         self.tOpen      = tOpen
         self.kOpenMs    = kOpenMs
         self.tClose     = tClose
@@ -55,13 +61,13 @@ public struct HoldsConfig {
     public let tauPoseConfidence:  Float
     public let tauPhase3Confidence: Float
 
-    public init(tHold:              Float        = 2.10,
-                kHoldMs:            TimeInterval = 100,
-                smoothKMs:          TimeInterval = 100,
-                tCommitMs:          TimeInterval = 300,
-                tMinBufferMs:       TimeInterval = 200,
-                tauPoseConfidence:  Float        = 0.6,
-                tauPhase3Confidence: Float       = 0.7) {
+    public init(tHold:              Float        = coreDefaults.holds.t_hold,
+                kHoldMs:            TimeInterval = coreDefaults.holds.k_hold_ms,
+                smoothKMs:          TimeInterval = coreDefaults.holds.smooth_k_ms,
+                tCommitMs:          TimeInterval = coreDefaults.holds.t_commit_ms,
+                tMinBufferMs:       TimeInterval = coreDefaults.holds.t_min_buffer_ms,
+                tauPoseConfidence:  Float        = coreDefaults.holds.tau_pose_confidence,
+                tauPhase3Confidence: Float       = coreDefaults.holds.tau_phase3_confidence) {
         self.tHold              = tHold
         self.kHoldMs            = kHoldMs
         self.smoothKMs          = smoothKMs
@@ -78,7 +84,8 @@ public struct HandGestureRecognizingConfig {
     public let handsRecognizingConfig: HandsRecognizingConfig
     public let gestureModelConfig:     GestureModelConfig
     public let enableRealTimeProcessing: Bool
-    public let gestureBufferSize:      Int
+    /// The longest cycle, counted from the shot that opened the gate.
+    public let gestureBufferMs:        TimeInterval
     public let confidenceThreshold:    Float
     public let motionGateConfig:       MotionGateConfig?
     public let holdsConfig:            HoldsConfig?
@@ -86,14 +93,14 @@ public struct HandGestureRecognizingConfig {
     public init(handsRecognizingConfig: HandsRecognizingConfig = .defaultConfig,
                 gestureModelConfig:     GestureModelConfig     = .defaultConfig,
                 enableRealTimeProcessing: Bool = true,
-                gestureBufferSize:      Int   = 30,
-                confidenceThreshold:    Float = 0.7,
+                gestureBufferMs:        TimeInterval = coreDefaults.gesture_buffer_ms,
+                confidenceThreshold:    Float = coreDefaults.confidence_threshold,
                 motionGateConfig:       MotionGateConfig? = nil,
                 holdsConfig:            HoldsConfig?      = nil) {
         self.handsRecognizingConfig  = handsRecognizingConfig
         self.gestureModelConfig      = gestureModelConfig
         self.enableRealTimeProcessing = enableRealTimeProcessing
-        self.gestureBufferSize       = gestureBufferSize
+        self.gestureBufferMs         = gestureBufferMs
         self.confidenceThreshold     = confidenceThreshold
         self.motionGateConfig        = motionGateConfig
         self.holdsConfig             = holdsConfig
@@ -138,19 +145,23 @@ public struct DetectedGesture {
     public let detectionTimestamp:  TimeInterval
     public let processingLatency:   TimeInterval
     public let candidateSetSize:    Int?
+    /// The slot of the hand that made the gesture.
+    public let slot:                Int
 
     public init(prediction:         GesturePrediction,
                 handfilm:           HandFilm,
                 handedness:         LeftOrRight,
                 detectionTimestamp: TimeInterval = Date().timeIntervalSince1970,
                 processingLatency:  TimeInterval = 0,
-                candidateSetSize:   Int?         = nil) {
+                candidateSetSize:   Int?         = nil,
+                slot:               Int          = 0) {
         self.prediction         = prediction
         self.handfilm           = handfilm
         self.handedness         = handedness
         self.detectionTimestamp = detectionTimestamp
         self.processingLatency  = processingLatency
         self.candidateSetSize   = candidateSetSize
+        self.slot               = slot
     }
 }
 
@@ -177,7 +188,19 @@ public struct GestureRecognizingStats {
     }
 }
 
+/// The gesture model's best candidate for one cycle, also when it was rejected.
+public struct BestGuess: Equatable {
+    /// Empty when the model had no candidate.
+    public let gestureId:  String
+    public let confidence: Float
+    /// Whether the confidence was high enough to recognise the gesture.
+    public let accepted:   Bool
+    public let slot:       Int
+}
+
 public struct HoldsTelemetry: Equatable {
+    /// The slot of the hand that made the hold.
+    public let slot:                Int
     public let lastPoseId:          Int?
     public let lastPoseLabel:       String?
     public let lastPoseConfidence:  Float?
@@ -185,12 +208,14 @@ public struct HoldsTelemetry: Equatable {
     public let observedSequence:    [Int]
     public let matchedGesture:      String?
 
-    public init(lastPoseId:         Int?    = nil,
+    public init(slot:               Int     = 0,
+                lastPoseId:         Int?    = nil,
                 lastPoseLabel:      String? = nil,
                 lastPoseConfidence: Float?  = nil,
                 lastPoseKind:       String? = nil,
                 observedSequence:   [Int]   = [],
                 matchedGesture:     String? = nil) {
+        self.slot               = slot
         self.lastPoseId         = lastPoseId
         self.lastPoseLabel      = lastPoseLabel
         self.lastPoseConfidence = lastPoseConfidence
@@ -220,29 +245,35 @@ public enum HandGestureRecognizingError: Error {
 // --------------------------------------------------------------------------
 
 public typealias GestureDetectionCallback    = (DetectedGesture) -> Void
-public typealias RawPredictionsCallback      = ([GesturePrediction]) -> Void
-public typealias HandTrackingUpdateCallback  = (HandShot) -> Void
+public typealias BestGuessCallback           = (BestGuess) -> Void
+/// The tracked hands of one camera frame; empty when no hand is in view.
+public typealias HandTrackingUpdateCallback  = ([TrackedHand]) -> Void
 public typealias StatusChangeCallback        = (GestureRecognizingStatus) -> Void
-public typealias MotionGateUpdateCallback    = (MotionGateState, Int) -> Void
+/// (slot, gate state, buffer count) of one hand.
+public typealias MotionGateUpdateCallback    = (Int, MotionGateState, Int) -> Void
 public typealias HoldsModeTelemetryCallback  = (HoldsTelemetry) -> Void
 
 // --------------------------------------------------------------------------
 // MARK: - HandGestureRecognizing
 // --------------------------------------------------------------------------
 
+/// Read it with:
+///   log show --last 5m --predicate 'subsystem == "com.cameragestures"'
+private let decisionLog = Logger(subsystem: "com.cameragestures", category: "decisions")
+
 public class HandGestureRecognizing {
 
     // MARK: Public callbacks
 
     public var gestureDetectionCallback:    GestureDetectionCallback?
-    /// Fires on every cycle end with ALL gesture probabilities, regardless of
-    /// confidence threshold and without cooldown gating.  Use for diagnostics.
-    public var rawPredictionsCallback:      RawPredictionsCallback?
+    /// After each cycle the gesture model looked at, before the cooldown.
+    public var bestGuessCallback:           BestGuessCallback?
     public var handTrackingUpdateCallback:  HandTrackingUpdateCallback?
     public var statusChangeCallback:        StatusChangeCallback?
     public var motionGateUpdateCallback:    MotionGateUpdateCallback?
     public var holdsModeTelemetryCallback:  HoldsModeTelemetryCallback?
-    public var handshotCallback:            HandShotCallback?
+    /// Every camera frame, on the camera queue.
+    public var handFrameCallback:           HandFrameCallback?
     public var handfilmCallback:            HandFilmCallback?
 
     // MARK: Runtime flags
@@ -294,12 +325,6 @@ public class HandGestureRecognizing {
     private var processingTimes:   [TimeInterval]      = []
     private var confidenceScores:  [Float]             = []
     private var recentHandshots:   [HandShot]          = []
-
-    // Cooldown (main thread)
-    private var cooldownEndTime: TimeInterval?  = nil
-    private var cooldownDuration: TimeInterval  = 1.0
-    private var pendingGesture: DetectedGesture? = nil
-    private var cooldownGen: Int = 0
 
     private var _gateEnabled  = false
     private var _bypassPhase2 = false
@@ -361,13 +386,17 @@ public class HandGestureRecognizing {
         }
         do {
             currentStatus = .initializing
-            try handsRecognizer.start()
+            // Set before the wait, so that a second start() or a stop() during it sees this one.
             isRunning = true
-            startTime = Date().timeIntervalSince1970
+            startTime = handsRecognizer.now()
             resetStats()
             startTimerTick()
+            try await handsRecognizer.start()
+            guard isRunning else { return }
             currentStatus = .running
         } catch {
+            stopTimerTick()
+            isRunning = false
             currentStatus = .error(error.localizedDescription)
             throw HandGestureRecognizingError.handsRecognizingError(error)
         }
@@ -376,22 +405,21 @@ public class HandGestureRecognizing {
     public func stop() {
         guard isRunning else { return }
         currentStatus = .stopping
-        handsRecognizer.stop()
-        stopTimerTick()
+        stopCamera()
         isRunning = false
         currentStatus = .idle
+        handsRecognizer.stopClock()
     }
 
     public func pause() {
         guard isRunning else { return }
-        handsRecognizer.stop()
-        stopTimerTick()
+        stopCamera()
         currentStatus = .paused
     }
 
     public func resume() async throws {
         guard currentStatus == .paused else { return }
-        try handsRecognizer.start()
+        try await handsRecognizer.start()
         startTimerTick()
         currentStatus = .running
     }
@@ -404,7 +432,7 @@ public class HandGestureRecognizing {
     public var  isActive: Bool  { isRunning && currentStatus.isActive }
 
     public func getStatistics() -> GestureRecognizingStats {
-        let uptime  = isRunning ? Date().timeIntervalSince1970 - startTime : 0
+        let uptime  = isRunning ? handsRecognizer.now() - startTime : 0
         let avgLat  = processingTimes.isEmpty  ? 0 : processingTimes.reduce(0,+) / Double(processingTimes.count)
         let avgConf = confidenceScores.isEmpty ? 0 : confidenceScores.reduce(0,+) / Float(confidenceScores.count)
         var byType: [String: Int] = [:]
@@ -417,6 +445,12 @@ public class HandGestureRecognizing {
             gesturesByType:          byType,
             uptime:                  uptime,
             fps:                     fps)
+    }
+
+    /// See `HandsRecognizing.targetFPS`. `initialize` sets it from the config.
+    public var targetFPS: Int? {
+        get { handsRecognizer.targetFPS }
+        set { handsRecognizer.targetFPS = newValue }
     }
 
     public func getRecentGestures(limit: Int = 10) -> [DetectedGesture] {
@@ -485,13 +519,10 @@ public class HandGestureRecognizing {
     private func buildRecognizer() {
         if let old = recognizerRef { cg_recognizer_destroy(old); recognizerRef = nil }
 
-        var c = cg_recognizer_default_config()
+        var c = coreDefaults
         c.gate_enabled        = config.motionGateConfig != nil ? 1 : 0
-        c.gesture_buffer_size = Int32(config.gestureBufferSize)
-        // Always pass 0.0 to the C++ layer so every cycle end fires the callback.
-        // Swift-side threshold (config.confidenceThreshold) gates the main
-        // gestureDetectionCallback; rawPredictionsCallback fires unconditionally.
-        c.confidence_threshold = 0.0
+        c.gesture_buffer_ms   = config.gestureBufferMs
+        c.confidence_threshold = config.confidenceThreshold
 
         if let mg = config.motionGateConfig {
             c.motion_gate.t_open     = mg.tOpen
@@ -524,18 +555,19 @@ public class HandGestureRecognizing {
 
         // Gesture callback
         let selfPtr = Unmanaged.passRetained(self)
-        cg_recognizer_set_gesture_callback(ref, { ctx, predPtr, film, candidateSize in
+        cg_recognizer_set_gesture_callback(ref, { ctx, predPtr, film, candidateSize, slot in
             guard let ctx, let predPtr else { return }
             let hgr = Unmanaged<HandGestureRecognizing>.fromOpaque(ctx).takeUnretainedValue()
-            hgr.handleGestureDetected(predPtr: predPtr, film: film, candidateSetSize: Int(candidateSize))
+            hgr.handleGestureDetected(predPtr: predPtr, film: film,
+                                      candidateSetSize: Int(candidateSize), slot: Int(slot))
         }, selfPtr.toOpaque())
 
         // Gate update callback
-        cg_recognizer_set_gate_update_callback(ref, { ctx, gateOpen, count in
+        cg_recognizer_set_gate_update_callback(ref, { ctx, slot, gateOpen, count in
             guard let ctx else { return }
             let hgr = Unmanaged<HandGestureRecognizing>.fromOpaque(ctx).takeUnretainedValue()
             let state: MotionGateState = gateOpen != 0 ? .open : .closed
-            DispatchQueue.main.async { hgr.motionGateUpdateCallback?(state, Int(count)) }
+            DispatchQueue.main.async { hgr.motionGateUpdateCallback?(Int(slot), state, Int(count)) }
         }, selfPtr.toOpaque())
 
         // Holds telemetry callback
@@ -543,13 +575,14 @@ public class HandGestureRecognizing {
         // (landmark review data, non-null only with retain_landmarks_for_review).
         // macOS HoldsTelemetry has no fields for them yet, so they are ignored
         // here; the iOS binding surfaces them as repShot / normalizedCoords.
-        cg_recognizer_set_holds_telemetry_callback(ref, { ctx, poseId, conf, seqPtr, seqLen, matchedPtr, _, _, _ in
+        cg_recognizer_set_holds_telemetry_callback(ref, { ctx, slot, poseId, conf, seqPtr, seqLen, matchedPtr, _, _, _ in
             guard let ctx else { return }
             let hgr = Unmanaged<HandGestureRecognizing>.fromOpaque(ctx).takeUnretainedValue()
             var seq: [Int] = []
             if let p = seqPtr { seq = (0..<Int(seqLen)).map { Int(p[$0]) } }
             let matched = matchedPtr.flatMap { String(cString: $0).nilIfEmpty() }
             let telemetry = HoldsTelemetry(
+                slot:               Int(slot),
                 lastPoseId:         Int(poseId),
                 lastPoseLabel:      nil,
                 lastPoseConfidence: conf,
@@ -557,6 +590,13 @@ public class HandGestureRecognizing {
                 observedSequence:   seq,
                 matchedGesture:     matched)
             DispatchQueue.main.async { hgr.holdsModeTelemetryCallback?(telemetry) }
+        }, selfPtr.toOpaque())
+
+        // Decision events: every decision goes to the system log
+        cg_recognizer_set_decision_event_callback(ref, { ctx, eventPtr in
+            guard let ctx, let eventPtr else { return }
+            let hgr = Unmanaged<HandGestureRecognizing>.fromOpaque(ctx).takeUnretainedValue()
+            hgr.handleDecision(eventPtr.pointee)
         }, selfPtr.toOpaque())
 
         // Release the retained reference when done wiring — the C++ side holds a raw
@@ -568,9 +608,9 @@ public class HandGestureRecognizing {
     // MARK: - Private: camera callbacks
 
     private func setupHandsRecognizingCallbacks() {
-        handsRecognizer.handshotCallback = { [weak self] shot in
-            self?.handleHandshot(shot)
-            self?.handshotCallback?(shot)
+        handsRecognizer.handFrameCallback = { [weak self] frame in
+            self?.handleFrame(frame)
+            self?.handFrameCallback?(frame)
         }
         handsRecognizer.handfilmCallback = { [weak self] film in
             self?.handfilmCallback?(film)
@@ -578,18 +618,51 @@ public class HandGestureRecognizing {
         }
     }
 
-    private func handleHandshot(_ shot: HandShot) {
+    /// Feeds every hand of the frame to the recognizer with its slot, or one
+    /// absent shot when no hand is in view.
+    private func handleFrame(_ frame: HandFrame) {
         pipelineQueue.async { [weak self] in
             guard let self else { return }
-            self.recentHandshots.append(shot)
-            if self.recentHandshots.count > self.config.gestureBufferSize {
-                self.recentHandshots.removeFirst()
+            let shots: [(shot: HandShot, slot: Int32)] = frame.hands.isEmpty
+                ? [(HandShot.absent(timestamp: frame.timestamp), Int32(-1))]
+                : frame.hands.map { ($0.shot, Int32($0.slot)) }
+            for entry in shots {
+                self.recentHandshots.append(entry.shot)
+                if self.recentHandshots.count > 30 { // only for the stats
+                    self.recentHandshots.removeFirst()
+                }
             }
-            DispatchQueue.main.async { self.handTrackingUpdateCallback?(shot) }
+            DispatchQueue.main.async { self.handTrackingUpdateCallback?(frame.hands) }
 
             guard let ref = self.recognizerRef else { return }
-            var c = shot.toCHandshot()
-            cg_recognizer_process_shot(ref, &c)
+            for entry in shots {
+                var c = entry.shot.toCHandshot()
+                cg_recognizer_process_shot(ref, &c, entry.slot)
+            }
+        }
+    }
+
+    // MARK: - Private: decisions of the C++ pipeline
+
+    private func handleDecision(_ event: cg_decision_event) {
+        // Called on pipelineQueue from the C++ callback.
+        let gestureId = event.gesture_id.map { String(cString: $0) } ?? ""
+        let topId     = event.top_gesture_id.map { String(cString: $0) } ?? ""
+        let kind      = String(cString: cg_decision_event_kind_name(event.kind))
+        let reason    = String(cString: cg_decision_event_reason_name(event.kind, event.reason))
+        decisionLog.notice("""
+            t=\(event.timestamp, format: .fixed(precision: 3), privacy: .public) \
+            slot=\(event.slot, privacy: .public) \(kind, privacy: .public) \(reason, privacy: .public) \
+            gesture=\(gestureId.isEmpty ? topId : gestureId, privacy: .public) \
+            confidence=\(event.confidence, format: .fixed(precision: 2), privacy: .public) \
+            pose=\(event.pose_id, privacy: .public) \
+            commit_deadline=\(event.commit_deadline, format: .fixed(precision: 3), privacy: .public)
+            """)
+
+        if event.kind == Int32(CG_EVENT_PHASE3_PREDICTION.rawValue) {
+            let guess = BestGuess(gestureId: topId, confidence: event.confidence,
+                                  accepted: event.accepted != 0, slot: Int(event.slot))
+            DispatchQueue.main.async { [weak self] in self?.bestGuessCallback?(guess) }
         }
     }
 
@@ -597,72 +670,27 @@ public class HandGestureRecognizing {
 
     private func handleGestureDetected(predPtr: UnsafePointer<cg_gesture_prediction>,
                                         film: cg_handfilm_ref?,
-                                        candidateSetSize: Int) {
-        // Called on pipelineQueue from the C++ callback.
-        let t0 = Date().timeIntervalSince1970
+                                        candidateSetSize: Int,
+                                        slot: Int) {
+        // Called on pipelineQueue from the C++ callback, outside a cooldown.
+        let t0 = handsRecognizer.now()
         let pred = GesturePrediction(fromCStruct: predPtr.pointee)
         let handfilm = handfilmFromRef(film)
         let handedness = handfilm.frames.first?.leftOrRight ?? .unknown
-
-        // Always fire raw predictions (all classes, no threshold, no cooldown).
-        let allPreds = gestureModel.predictAllGestures(handfilm: handfilm)
-        let top = allPreds.first
-        print("[CG:Swift] handleGestureDetected  top=\(top?.gestureName ?? "-")  conf=\(String(format: "%.3f", top?.confidence ?? 0))  threshold=\(config.confidenceThreshold)")
-        Task { @MainActor [weak self] in
-            self?.rawPredictionsCallback?(allPreds)
-        }
-
-        // Main callback only fires when confidence meets the Swift-side threshold.
-        guard pred.confidence >= config.confidenceThreshold else { return }
-
         let detected = DetectedGesture(
             prediction:         pred,
             handfilm:           handfilm,
             handedness:         handedness,
-            detectionTimestamp: Date().timeIntervalSince1970,
-            processingLatency:  Date().timeIntervalSince1970 - t0,
-            candidateSetSize:   candidateSetSize >= 0 ? candidateSetSize : nil)
+            // The gesture may have waited for the end of a cooldown.
+            detectionTimestamp: handfilm.endTime,
+            processingLatency:  handsRecognizer.now() - t0,
+            candidateSetSize:   candidateSetSize >= 0 ? candidateSetSize : nil,
+            slot:               slot)
 
-        let cooldownSec = (config.motionGateConfig?.cooldownMs ?? 1000) / 1000.0
-        Task { @MainActor [weak self] in
-            self?.emitOrQueueGated(detected, cooldown: cooldownSec)
-        }
+        Task { @MainActor [weak self] in self?.processDetectedGesture(detected) }
     }
 
-    // MARK: - Private: cooldown (MainActor)
-
-    @MainActor
-    private func emitOrQueueGated(_ gesture: DetectedGesture, cooldown: TimeInterval) {
-        let now = Date().timeIntervalSince1970
-        if let end = cooldownEndTime, now < end {
-            pendingGesture = gesture
-        } else {
-            processDetectedGesture(gesture)
-            startCooldown(duration: cooldown)
-        }
-    }
-
-    @MainActor
-    private func startCooldown(duration: TimeInterval) {
-        cooldownGen += 1
-        let gen = cooldownGen
-        cooldownEndTime = Date().timeIntervalSince1970 + duration
-        cooldownDuration = duration
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
-            self?.cooldownExpired(generation: gen)
-        }
-    }
-
-    @MainActor
-    private func cooldownExpired(generation: Int) {
-        guard generation == cooldownGen else { return }
-        cooldownEndTime = nil
-        guard let g = pendingGesture else { return }
-        pendingGesture = nil
-        processDetectedGesture(g)
-        startCooldown(duration: cooldownDuration)
-    }
+    // MARK: - Private: reported gestures (MainActor)
 
     @MainActor
     private func processDetectedGesture(_ gesture: DetectedGesture) {
@@ -680,8 +708,7 @@ public class HandGestureRecognizing {
         src.schedule(deadline: .now(), repeating: .milliseconds(10))
         src.setEventHandler { [weak self] in
             guard let self, let ref = self.recognizerRef else { return }
-            let now = Date().timeIntervalSince1970
-            _ = cg_recognizer_tick_timers(ref, now)
+            _ = cg_recognizer_tick_timers(ref, self.handsRecognizer.now())
         }
         src.resume()
         timerSource = src
@@ -690,6 +717,17 @@ public class HandGestureRecognizing {
     private func stopTimerTick() {
         timerSource?.cancel()
         timerSource = nil
+    }
+
+    /// Stops the camera and the timers. A gesture that waits for the end of the
+    /// cooldown is dropped, or it would be reported at the next start.
+    private func stopCamera() {
+        handsRecognizer.stopKeepingClock()
+        stopTimerTick()
+        pipelineQueue.async { [weak self] in
+            guard let self, let ref = self.recognizerRef else { return }
+            cg_recognizer_reset_cooldown(ref)
+        }
     }
 
     // MARK: - Private: helpers

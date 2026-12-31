@@ -230,6 +230,9 @@ const char* cg_decision_event_kind_name(int kind) {
     case CG_EVENT_HOLD_COMPLETED:    return "hold_completed";
     case CG_EVENT_PHASE3_PREDICTION: return "phase3_prediction";
     case CG_EVENT_COMMIT_FIRED:      return "commit_fired";
+    case CG_EVENT_COOLDOWN_STARTED:   return "cooldown_started";
+    case CG_EVENT_COOLDOWN_EXPIRED:   return "cooldown_expired";
+    case CG_EVENT_GESTURE_SUPPRESSED: return "gesture_suppressed";
     }
     return "unknown";
 }
@@ -273,8 +276,17 @@ const char* cg_decision_event_reason_name(int kind, int reason) {
         case CG_COMMIT_T_MIN_BUFFER: return "t_min_buffer";
         }
         break;
+    case CG_EVENT_GESTURE_SUPPRESSED:
+        switch (reason) {
+        case CG_SUPPRESS_REPLACED:       return "replaced";
+        case CG_SUPPRESS_OTHER_HAND:     return "same_gesture_other_hand";
+        case CG_SUPPRESS_COOLDOWN_RESET: return "cooldown_reset";
+        }
+        break;
     case CG_EVENT_GATE_OPENED:
     case CG_EVENT_PHASE3_PREDICTION:
+    case CG_EVENT_COOLDOWN_STARTED:
+    case CG_EVENT_COOLDOWN_EXPIRED:
         return "";
     }
     return "unknown";
@@ -299,6 +311,11 @@ int cg_recognizer_tick_timers(cg_recognizer_ref recognizer, double now) {
 void cg_recognizer_reset_gate(cg_recognizer_ref recognizer) {
     if (!recognizer) return;
     recognizer->recognizer.resetGateState();
+}
+
+void cg_recognizer_reset_cooldown(cg_recognizer_ref recognizer) {
+    if (!recognizer) return;
+    recognizer->recognizer.resetCooldown();
 }
 
 void cg_recognizer_set_gate_enabled(cg_recognizer_ref recognizer, int enabled) {

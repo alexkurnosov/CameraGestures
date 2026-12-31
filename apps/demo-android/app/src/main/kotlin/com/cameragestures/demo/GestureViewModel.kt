@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.cameragestures.GestureModel
+import com.cameragestures.HandFrame
 import com.cameragestures.HandGestureRecognizing
 import com.cameragestures.HandsRecognizing
 import com.cameragestures.HandsRecognizingConfig
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,6 +34,13 @@ class GestureViewModel(private val context: Context) : ViewModel() {
 
     val detectedGesture = MutableStateFlow<String?>(null)
     val modelState      = MutableStateFlow<ModelState>(ModelState.Loading)
+    /** Whether the gate of each hand is open, by slot. */
+    val openGates       = MutableStateFlow(listOf(false, false))
+    /** Mean rate over the last 30 camera frames. */
+    val measuredFps     = MutableStateFlow(0.0)
+    /** Null is Auto. */
+    val targetFps       = MutableStateFlow<Int?>(null)
+    val cameraError     = MutableStateFlow<String?>(null)
 
     // Single serial executor for all recognizer operations.
     private val pipelineExecutor = Executors.newSingleThreadExecutor()
@@ -40,6 +49,7 @@ class GestureViewModel(private val context: Context) : ViewModel() {
     private val gestureModel         = GestureModel()
     private val gestureRecognizing   = HandGestureRecognizing()
     private val initialized          = AtomicBoolean(false)
+    private val frameTimes           = ArrayDeque<Double>() // pipelineExecutor only
 
     init {
         viewModelScope.launch(Dispatchers.IO) { initPipeline() }
@@ -49,20 +59,26 @@ class GestureViewModel(private val context: Context) : ViewModel() {
     // ---- Init ---------------------------------------------------------------
 
     private fun initPipeline() {
-        val tfliteFile   = copyAsset("gesture_model.tflite")
-        val registryFile = copyAsset("gestures.json")
+        val gestureFile  = copyAsset("gesture_model.tflite")
+        val idsFile      = copyAsset("gesture_ids.json")
+        val poseFile     = copyAsset("pose_model.tflite")
+        val manifestFile = copyAsset("pose_manifest.json")
 
-        if (tfliteFile == null || registryFile == null) {
+        if (gestureFile == null || idsFile == null || poseFile == null || manifestFile == null) {
             modelState.value = ModelState.Error(
-                "gesture_model.tflite or gestures.json not found.\n" +
-                "Copy them to apps/demo-android/app/src/main/assets/ and rebuild."
+                "A model file is missing.\n" +
+                "See PUT_MODEL_FILES_HERE.txt in apps/demo-android/app/src/main/assets/."
             )
             return
         }
 
-        val loaded = gestureModel.load(tfliteFile.absolutePath, registryFile.absolutePath)
-        if (!loaded) {
+        val ids = JSONArray(idsFile.readText()).let { json -> List(json.length()) { json.getString(it) } }
+        if (!gestureModel.loadWithIds(gestureFile.absolutePath, ids)) {
             modelState.value = ModelState.Error("Failed to load gesture model (TFLite error).")
+            return
+        }
+        if (!gestureModel.loadPose(poseFile.absolutePath, manifestFile.absolutePath)) {
+            modelState.value = ModelState.Error("Failed to load pose model.")
             return
         }
 
@@ -72,7 +88,6 @@ class GestureViewModel(private val context: Context) : ViewModel() {
             return
         }
 
-        // Wire handshot callback: MediaPipe result thread → pipelineExecutor.
         gestureRecognizing.onGestureDetected = { name, confidence ->
             Log.d(TAG, "Gesture: $name (${String.format("%.2f", confidence)})")
             viewModelScope.launch {
@@ -82,9 +97,13 @@ class GestureViewModel(private val context: Context) : ViewModel() {
             }
         }
 
-        handsRecognizing.handshotCallback = { shot ->
-            if (!shot.isAbsent) Log.d(TAG, "Shot: hand present ts=${shot.timestamp}")
-            pipelineExecutor.execute { gestureRecognizing.processShot(shot) }
+        // MediaPipe result thread → pipelineExecutor.
+        handsRecognizing.handFrameCallback = { frame ->
+            pipelineExecutor.execute {
+                gestureRecognizing.processFrame(frame)
+                openGates.value = List(2) { gestureRecognizing.isGateOpen(it) }
+                measureFps(frame)
+            }
         }
 
         handsRecognizing.initialize(HandsRecognizingConfig())
@@ -99,11 +118,24 @@ class GestureViewModel(private val context: Context) : ViewModel() {
         val image = imageProxy.image
         if (image != null && initialized.get()) {
             // MediaPipe detectAsync is thread-safe; call directly from the analyzer thread.
-            val tsMs     = imageProxy.imageInfo.timestamp / 1_000_000L
             val rotation = imageProxy.imageInfo.rotationDegrees
-            handsRecognizing.pushFrame(image, tsMs, rotation)
+            handsRecognizing.pushFrame(image, imageProxy.imageInfo.timestamp, rotation)
         }
         imageProxy.close()
+    }
+
+    fun onCameraStopped() {
+        pipelineExecutor.execute { gestureRecognizing.cameraStopped() }
+    }
+
+    private fun measureFps(frame: HandFrame) {
+        // A gap means that the camera was restarted.
+        if (frameTimes.isNotEmpty() && frame.timestamp - frameTimes.last() > 1) frameTimes.clear()
+        frameTimes.addLast(frame.timestamp)
+        if (frameTimes.size > 31) frameTimes.removeFirst()
+        if (frameTimes.size > 1) {
+            measuredFps.value = (frameTimes.size - 1) / (frameTimes.last() - frameTimes.first())
+        }
     }
 
     // ---- Timer loop ---------------------------------------------------------
@@ -113,8 +145,7 @@ class GestureViewModel(private val context: Context) : ViewModel() {
             while (isActive) {
                 delay(10)
                 if (initialized.get()) {
-                    val nowSec = System.currentTimeMillis() / 1000.0
-                    pipelineExecutor.execute { gestureRecognizing.tickTimers(nowSec) }
+                    pipelineExecutor.execute { gestureRecognizing.tickTimers(handsRecognizing.now()) }
                 }
             }
         }
@@ -133,11 +164,10 @@ class GestureViewModel(private val context: Context) : ViewModel() {
     // ---- Helpers ------------------------------------------------------------
 
     private fun copyAsset(name: String): File? = try {
+        // Copied on every start, so an updated app does not keep its old models.
         val file = File(context.filesDir, name)
-        if (!file.exists()) {
-            context.assets.open(name).use { input ->
-                file.outputStream().use { input.copyTo(it) }
-            }
+        context.assets.open(name).use { input ->
+            file.outputStream().use { input.copyTo(it) }
         }
         file
     } catch (e: Exception) {

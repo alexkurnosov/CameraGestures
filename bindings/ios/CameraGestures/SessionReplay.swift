@@ -43,7 +43,7 @@ public struct SessionReplay {
     /// One per recorded row, in the same order.
     public let rows: [SessionTelemetryRow]
     /// The replayed core events. There are no binding events: the replay runs
-    /// the library only, so it has no cooldowns or suppressed gestures.
+    /// the library only. The cooldown events are not compared with the recording.
     public let events: [SessionEvent]
     public let divergences: [SessionDivergence]
     /// Names of the model files that differ from the recording, e.g.

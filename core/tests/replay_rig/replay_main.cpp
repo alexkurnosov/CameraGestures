@@ -77,7 +77,8 @@
 //     {"motion_gate": {"t_open": 20}, "gesture_buffer_ms": 1500}.
 //   - Binding events are kept, at the same place between the shots around them,
 //     except cooldown and suppressed gesture events, which describe gestures of
-//     the old rules. The recorder writes its own capture_degraded events again.
+//     the old rules. The library writes its own, and the recorder writes its
+//     own capture_degraded events again.
 //   - The video is copied. The manifest names the original in
 //     provenance.extra.converted_from.
 //   - --drop removes whole frames before the hands get their slots, to compare
@@ -791,6 +792,7 @@ int main(int argc, char** argv) {
     cg_recognizer_config cfg = cg_recognizer_default_config();
     cfg.gate_enabled          = 1;
     cfg.holds_enabled         = (args.holds && !args.pose_model_path.empty()) ? 1 : 0;
+    cfg.motion_gate.cooldown_ms = 0; // report every gesture of a film
 
     cg_recognizer_ref rec = cg_recognizer_create(&cfg, model);
     if (!rec) {

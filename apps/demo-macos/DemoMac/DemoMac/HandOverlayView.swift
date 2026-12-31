@@ -4,15 +4,14 @@ import SwiftUI
 /// camera preview, so we can visually confirm whether the landmark model is
 /// actually tracking the user's hand.
 ///
-/// Landmarks arrive in normalized [0,1] image-space coordinates. The camera
+/// Points arrive as fractions of the picture's width and height. The camera
 /// preview uses .resizeAspectFill, so the displayed image is scaled to fill
 /// the view (cropping the longer dimension). We mirror that transform here so
 /// the skeleton lands on the visible portion of the frame.
 struct HandOverlayView: View {
-    let landmarks: [Point3D]          // 21 normalized points (or empty)
-    let cameraWidth:  CGFloat          // source frame width  in pixels
-    let cameraHeight: CGFloat          // source frame height in pixels
-    let mirrored:     Bool             // front-facing camera is shown mirrored
+    let points: [CGPoint]
+    let color:  Color
+    let pictureAspect: CGFloat         // width / height
 
     /// MediaPipe hand-skeleton edges.
     private static let connections: [(Int, Int)] = [
@@ -32,14 +31,8 @@ struct HandOverlayView: View {
 
     var body: some View {
         GeometryReader { geo in
-            if landmarks.count == 21 {
-                let viewPoints = landmarks.map { lm in
-                    Self.projectAspectFill(
-                        nx: CGFloat(lm.x), ny: CGFloat(lm.y),
-                        camW: cameraWidth, camH: cameraHeight,
-                        viewSize: geo.size,
-                        mirrored: mirrored)
-                }
+            if points.count == 21 {
+                let viewPoints = points.map { Self.project($0, aspect: pictureAspect, viewSize: geo.size) }
                 ZStack {
                     // Skeleton edges
                     Path { p in
@@ -48,7 +41,7 @@ struct HandOverlayView: View {
                             p.addLine(to: viewPoints[b])
                         }
                     }
-                    .stroke(Color.green, lineWidth: 2)
+                    .stroke(color, lineWidth: 2)
 
                     // Landmark dots
                     Path { p in
@@ -57,32 +50,19 @@ struct HandOverlayView: View {
                                                     width: 8,    height: 8))
                         }
                     }
-                    .fill(Color.green)
+                    .fill(color)
                 }
                 .allowsHitTesting(false)
             }
         }
     }
 
-    /// Map a normalized image-space point to view-space coordinates, accounting
-    /// for AVCaptureVideoPreviewLayer's .resizeAspectFill cropping and the
-    /// horizontal mirroring applied to front-facing camera previews.
-    private static func projectAspectFill(
-        nx: CGFloat, ny: CGFloat,
-        camW: CGFloat, camH: CGFloat,
-        viewSize: CGSize,
-        mirrored: Bool
-    ) -> CGPoint {
-        let scale     = max(viewSize.width / camW, viewSize.height / camH)
-        let scaledW   = camW * scale
-        let scaledH   = camH * scale
-        let offsetX   = (viewSize.width  - scaledW) / 2
-        let offsetY   = (viewSize.height - scaledH) / 2
-
-        // Apply horizontal mirror in image space if the preview is mirrored.
-        let displayNx = mirrored ? (1.0 - nx) : nx
-        let x = displayNx * scaledW + offsetX
-        let y = ny        * scaledH + offsetY
-        return CGPoint(x: x, y: y)
+    /// Maps a picture point to the view, with the .resizeAspectFill cropping of
+    /// the preview. The preview is mirrored, so x is too.
+    private static func project(_ point: CGPoint, aspect: CGFloat, viewSize: CGSize) -> CGPoint {
+        let height = max(viewSize.height, viewSize.width / aspect)
+        let width  = height * aspect
+        return CGPoint(x: (1 - point.x) * width  + (viewSize.width  - width)  / 2,
+                       y: point.y       * height + (viewSize.height - height) / 2)
     }
 }

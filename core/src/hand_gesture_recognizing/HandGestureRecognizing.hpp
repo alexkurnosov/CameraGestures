@@ -3,6 +3,7 @@
 #include "MotionGate.hpp"
 #include "HoldDetector.hpp"
 #include "PrefixMatcher.hpp"
+#include "CooldownQueue.hpp"
 #include "GestureModel.hpp"
 #include "HandTracker.hpp"
 #include "CameraGestures/Types.h"
@@ -122,16 +123,19 @@ public:
     // ends the cycle of any hand unseen for longer than kHandLostSec. A shot
     // that is not later than the hand's last one is ignored, because some
     // training films repeat a timestamp.
-    // Fires on_gesture synchronously if a gesture is detected.
+    // Fires on_gesture synchronously if a gesture is detected outside a cooldown.
     void processShot(const cg_handshot& shot, int slot);
 
-    // Tick every hand's T_commit / T_min_buffer timers. Must be called by the
+    // Tick the cooldown and every hand's T_commit / T_min_buffer timers. Must be called by the
     // platform layer at regular intervals (e.g. every ~10 ms on the serial
     // queue). Returns true if a commit was fired.
     bool tickTimers(double now);
 
-    // Reset all gate / Phase-2 state of both hands.
+    // Reset all gate / Phase-2 state of both hands. The cooldown continues.
     void resetGateState();
+
+    // Forget the cooldown and drop the gesture that waits for its end.
+    void resetCooldown();
 
     // Accumulated in-progress handfilm (used by the Swift binding to expose
     // harvestHandfilm / resetHandfilm equivalents).
@@ -183,6 +187,8 @@ private:
     FrameScratch frame_;
     double       last_shot_time_ = 0.0;
 
+    CooldownQueue cooldown_; // shared by both hands
+
     void createPrefixMatchers(const CgPoseManifest& manifest);
     void loseHand(Hand& hand, double now);
     void handleShotWithGate(Hand& hand, const cg_handshot& shot);
@@ -197,8 +203,14 @@ private:
     void recognizeRestricted(int slot, cg_handfilm_ref film,
                              const std::set<std::string>& candidates, double now);
     void recognizeUnrestricted(int slot, cg_handfilm_ref film, double now);
-    void emitGesture(int slot, cg_handfilm_ref film, const cg_gesture_prediction& pred,
-                     int candidate_set_size);
+    // Reports the gesture, or holds or drops it inside a cooldown window.
+    void submitGesture(int slot, cg_handfilm_ref film, const cg_gesture_prediction& pred,
+                       int candidate_set_size, double now);
+    void endCooldownIfOver(double now);
+    void reportCooldownStarted(const cg_gesture_prediction& pred, int slot,
+                               double detected_at, double now);
+    void reportSuppressed(const CooldownQueue::Gesture& gesture, cg_suppress_reason reason,
+                          const char* replaced_by, double now);
     void reportGateUpdate(const Hand& hand);
     cg_handfilm_ref makeFilm(const std::vector<cg_handshot>& shots);
     void resetHand(Hand& hand);

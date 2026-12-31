@@ -13,23 +13,29 @@ class GestureViewModel: ObservableObject {
 
     // Confirmed gesture (confidence >= kConfirmedThreshold); cleared after 3 s.
     @Published var detectedGesture: String? = nil
-    // All-class probabilities from the latest cycle end (updated without cooldown).
-    @Published var latestPredictions: [GesturePrediction] = []
-    // Most recent non-absent handshot landmarks (21 points in normalized [0,1]
-    // image space). Powers the on-screen hand skeleton overlay so we can see
-    // exactly what the landmark model is producing each frame.
-    @Published var latestLandmarks: [Point3D] = []
+    // The model's best candidate for the latest movement, also when rejected.
+    @Published var bestGuess: BestGuess? = nil
+    // The latest frame, for the skeleton overlay.
+    @Published var handFrame: HandFrame?
+    // Gate state of each hand, by slot.
+    @Published var gates: [MotionGateState] = [.closed, .closed]
+    // Mean rate over the last 30 camera frames.
+    @Published var measuredFPS: Double = 0
+    // Nil is Auto.
+    @Published private(set) var targetFPS: Int? = nil
+    /// Target FPS can't be changed while the camera starts.
+    @Published private(set) var isStarting = false
 
     @Published var pipelineState: PipelineState = .loading
 
-    // Use confidenceThreshold: 0.65 for the "confirmed" green badge.
     private let recognizer = HandGestureRecognizing(
         config: HandGestureRecognizingConfig(
-            confidenceThreshold: 0.65,
-            motionGateConfig: .defaultConfig
+            motionGateConfig: .defaultConfig,
+            holdsConfig: .defaultConfig
         )
     )
     private var clearTask: Task<Void, Never>?
+    private var frameTimes: [TimeInterval] = []
 
     init() {
         Task { await setup() }
@@ -39,37 +45,31 @@ class GestureViewModel: ObservableObject {
 
     private func setup() async {
         do {
-            let modelPath    = try bundledAssetPath("gesture_model.tflite")
-            let registryPath = try bundledAssetPath("gestures.json")
+            let ids = try JSONDecoder().decode(
+                [String].self, from: Data(contentsOf: URL(fileURLWithPath: bundledAssetPath("gesture_ids.json"))))
 
             try await recognizer.initialize()
-            try recognizer.loadModel(from: modelPath, registryPath: registryPath)
+            try recognizer.loadModel(from: bundledAssetPath("gesture_model.tflite"), gestureIds: ids)
+            try recognizer.loadPoseModel(tflitePath: bundledAssetPath("pose_model.tflite"),
+                                         manifestPath: bundledAssetPath("pose_manifest.json"))
 
-            // Raw predictions: fires on every cycle end regardless of confidence.
-            // Drives the always-visible probability panel.
-            recognizer.rawPredictionsCallback = { [weak self] predictions in
+            recognizer.bestGuessCallback = { [weak self] guess in
+                Task { @MainActor [weak self] in self?.bestGuess = guess }
+            }
+            recognizer.motionGateUpdateCallback = { [weak self] slot, state, _ in
                 Task { @MainActor [weak self] in
-                    self?.latestPredictions = predictions
+                    if self?.gates[slot] != state { self?.gates[slot] = state }
                 }
             }
 
-            // Confirmed gesture: fires only when confidence >= 0.65 (Swift-side gate).
             recognizer.gestureDetectionCallback = { [weak self] detected in
                 Task { @MainActor [weak self] in
                     self?.showGesture(detected.prediction.gestureName)
                 }
             }
 
-            // Per-frame handshot: feeds the live landmark overlay. Skip absent
-            // shots so the overlay vanishes when no detection is emitted.
-            recognizer.handshotCallback = { [weak self] shot in
-                Task { @MainActor [weak self] in
-                    if shot.isAbsent {
-                        self?.latestLandmarks = []
-                    } else {
-                        self?.latestLandmarks = shot.landmarks
-                    }
-                }
+            recognizer.handFrameCallback = { [weak self] frame in
+                Task { @MainActor [weak self] in self?.showFrame(frame) }
             }
 
             pipelineState = .ready
@@ -84,6 +84,8 @@ class GestureViewModel: ObservableObject {
     // MARK: Camera
 
     func startCamera() async {
+        isStarting = true
+        defer { isStarting = false }
         guard await HandsRecognizing.requestCameraPermission() else {
             pipelineState = .error("Camera permission denied")
             return
@@ -91,9 +93,20 @@ class GestureViewModel: ObservableObject {
         do {
             try await recognizer.start()
             pipelineState = .running
+        } catch HandGestureRecognizingError.handsRecognizingError(let cause) {
+            pipelineState = .error(cause.localizedDescription)
         } catch {
             pipelineState = .error(error.localizedDescription)
         }
+    }
+
+    /// Restarts the camera at the new rate. A camera that cannot run at it
+    /// leaves the error on screen until another rate is chosen.
+    func setTargetFPS(_ fps: Int?) async {
+        targetFPS = fps
+        recognizer.stop()
+        recognizer.targetFPS = fps
+        await startCamera()
     }
 
     func stopCamera() {
@@ -102,6 +115,17 @@ class GestureViewModel: ObservableObject {
     }
 
     // MARK: Private
+
+    private func showFrame(_ frame: HandFrame) {
+        handFrame = frame
+        // The clock starts again with the camera.
+        if let last = frameTimes.last, frame.timestamp <= last || frame.timestamp - last > 1 { frameTimes = [] }
+        frameTimes.append(frame.timestamp)
+        if frameTimes.count > 31 { frameTimes.removeFirst() }
+        if frameTimes.count > 1, let first = frameTimes.first {
+            measuredFPS = Double(frameTimes.count - 1) / (frame.timestamp - first)
+        }
+    }
 
     private func showGesture(_ name: String) {
         clearTask?.cancel()

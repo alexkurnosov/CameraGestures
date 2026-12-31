@@ -24,6 +24,8 @@ add_executable(cg_tests
     # Motion energy Stage 3: energy per second and the session converter
     test_motion_energy.cpp
     test_session_convert.cpp
+    # Motion energy Stage 7: the cooldown between reported gestures
+    test_cooldown.cpp
     replay_rig/SessionConvert.cpp
 )
 

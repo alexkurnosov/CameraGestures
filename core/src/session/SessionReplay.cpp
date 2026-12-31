@@ -118,6 +118,14 @@ std::vector<size_t> unitsOf(const std::vector<cg_frame_telemetry>& rows) {
     return unit;
 }
 
+// Cooldown events are shown but not compared: sessions recorded before the
+// library had a cooldown do not have them as core events.
+bool isCooldownEvent(const std::string& name) {
+    return name == cg_decision_event_kind_name(CG_EVENT_COOLDOWN_STARTED)
+        || name == cg_decision_event_kind_name(CG_EVENT_COOLDOWN_EXPIRED)
+        || name == cg_decision_event_kind_name(CG_EVENT_GESTURE_SUPPRESSED);
+}
+
 // The replay's recognizer callbacks. An event made by a shot belongs to that
 // shot's row; one fired by a timer or a reset belongs to the row before it.
 struct Sink {
@@ -138,9 +146,11 @@ void onRow(void* ctx, const cg_frame_telemetry* row) {
 void onEvent(void* ctx, const cg_decision_event* event) {
     auto* s = static_cast<Sink*>(ctx);
     std::string line = decisionEventLine(*event, s->track);
-    const size_t rows = s->out->rows.size();
-    const size_t row  = s->in_shot ? rows : (rows > 0 ? rows - 1 : 0);
-    s->units[(*s->unit_of)[std::min(row, s->unit_of->size() - 1)]].push_back(comparable(line));
+    if (!isCooldownEvent(cg_decision_event_kind_name(event->kind))) {
+        const size_t rows = s->out->rows.size();
+        const size_t row  = s->in_shot ? rows : (rows > 0 ? rows - 1 : 0);
+        s->units[(*s->unit_of)[std::min(row, s->unit_of->size() - 1)]].push_back(comparable(line));
+    }
     s->out->events.push_back(std::move(line));
 }
 
@@ -180,7 +190,7 @@ std::vector<std::vector<json>> placeRecordedEvents(cg_session_reader_ref reader,
             if (event == "gate_reset") resets->push_back({t});
             continue;
         }
-        if (source != "core" || n == 0) continue;
+        if (source != "core" || n == 0 || isCooldownEvent(event)) continue;
         const int         track  = j.value("track", CG_SESSION_ABSENT_TRACK);
         const std::string reason = j.value("reason", "");
 

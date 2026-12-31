@@ -294,7 +294,8 @@ struct SessionLayersView: View {
            time - layers.suppressed[index].detectedAt < Self.recent {
             let gesture = layers.suppressed[index]
             parts.append(gesture.replacedBy.isEmpty
-                ? String(format: "suppressed %@ %.2f from the other hand",
+                ? String(format: gesture.isDroppedAtStop ? "suppressed %@ %.2f when the camera stopped"
+                                                         : "suppressed %@ %.2f from the other hand",
                          gesture.gestureId, gesture.confidence)
                 : String(format: "suppressed %@ %.2f, replaced by %@",
                          gesture.gestureId, gesture.confidence, gesture.replacedBy))
@@ -510,7 +511,7 @@ struct SessionLayersView: View {
         let rows = result.divergences.reduce(0) { $0 + $1.rowCount }
         let count = result.divergences.count
         return "\(count) divergence\(count == 1 ? "" : "s") over \(rows) of \(result.rowCount) rows."
-            + (player.showsReplayed ? " Replayed: library only, no cooldowns." : "")
+            + (player.showsReplayed ? " Replayed: cooldowns are not compared." : "")
     }
 
     /// The divergence at the playhead, if any.

@@ -50,6 +50,9 @@ lipo -create \
     -output "$FRAMEWORK/Versions/A/CameraGestures"
 
 cp -R "$CORE_DIR/include/CameraGestures/." "$FRAMEWORK/Versions/A/Headers/"
+# This library is built without session capture; CameraGestures.h includes the
+# header only when it is there.
+rm "$FRAMEWORK/Versions/A/Headers/SessionCapture.h"
 
 cat > "$FRAMEWORK/Versions/A/Resources/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

@@ -177,8 +177,8 @@ int cg_session_recorder_append_telemetry(cg_session_recorder_ref   recorder,
 int cg_session_recorder_append_decision_event(cg_session_recorder_ref  recorder,
                                               const cg_decision_event* event);
 
-/* Appends an event from the platform binding (cooldown windows, suppressed
- * gestures, status changes) to events.jsonl as
+/* Appends an event from the platform binding (status changes, gate resets,
+ * video events) to events.jsonl as
  *     {"t": timestamp, "source": "binding", "event": event, ...fields}
  * fields_json: a JSON object whose members are added to the line, or NULL.
  * Its "t", "source" and "event" members, if any, are ignored. Binding events
@@ -328,7 +328,8 @@ const char* cg_session_reader_event_json(cg_session_reader_ref reader, size_t i)
  *     before its time.
  * A unit whose events differ marks its first row. Each run of consecutive
  * rows that differ is one divergence. Binding and recorder events are not
- * compared: the replay runs the library only.
+ * compared: the replay runs the library only. The library's cooldown events are
+ * replayed but not compared, because older sessions have them as binding events.
  * ---------------------------------------------------------------------------- */
 
 typedef struct cg_session_replay_s* cg_session_replay_ref;

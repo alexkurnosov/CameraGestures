@@ -123,6 +123,21 @@ std::string decisionEventLine(const cg_decision_event& e, int track_index) {
         j["commit_deadline"]     = e.commit_deadline;
         j["min_buffer_deadline"] = e.min_buffer_deadline;
         break;
+    case CG_EVENT_COOLDOWN_STARTED:
+        j["gesture_id"]  = e.gesture_id;
+        j["confidence"]  = e.confidence;
+        j["detected_at"] = e.detected_at;
+        j["duration"]    = e.cooldown_sec;
+        break;
+    case CG_EVENT_COOLDOWN_EXPIRED:
+        j["gesture_id"] = e.gesture_id;
+        break;
+    case CG_EVENT_GESTURE_SUPPRESSED:
+        j["gesture_id"]  = e.gesture_id;
+        j["confidence"]  = e.confidence;
+        j["detected_at"] = e.detected_at;
+        if (e.replaced_by[0] != '\0') j["replaced_by"] = e.replaced_by;
+        break;
     default:
         break;
     }

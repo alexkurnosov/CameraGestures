@@ -190,19 +190,6 @@ public class GestureModel {
         return GesturePrediction(fromCStruct: out)
     }
 
-    /// Return ALL gesture predictions sorted by confidence descending, with no threshold.
-    /// Includes every class the model knows (excluding _none — see the noneConfidence
-    /// helper).  Never throws; returns [] if the model is not loaded or the film is empty.
-    public func predictAllGestures(handfilm: HandFilm) -> [GesturePrediction] {
-        guard let ref = modelRef, !handfilm.frames.isEmpty else { return [] }
-        let film = handfilm.toCRef()
-        defer { cg_handfilm_destroy(film) }
-        let cap = 30  // more than enough for any gesture registry
-        var buf = [cg_gesture_prediction](repeating: cg_gesture_prediction(), count: cap)
-        let n = cg_gesture_model_classify_topk(ref, film, Int32(cap), 0.0, &buf, Int32(cap))
-        return (0..<Int(n)).map { GesturePrediction(fromCStruct: buf[$0]) }
-    }
-
     public func predictTopK(handfilm: HandFilm, k: Int) throws -> [GesturePrediction] {
         guard let ref = modelRef else { throw GestureModelError.modelNotLoaded }
         guard !handfilm.frames.isEmpty else { throw GestureModelError.invalidInput }

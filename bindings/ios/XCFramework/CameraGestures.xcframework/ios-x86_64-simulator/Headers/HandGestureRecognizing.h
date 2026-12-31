@@ -32,7 +32,8 @@ typedef struct cg_motion_gate_config {
     double k_open_ms;    /* gate opens after exceeding t_open for this many ms */
     float  t_close;      /* energy threshold to close the gate */
     double k_close_ms;   /* gate closes after falling below t_close for this many ms */
-    double cooldown_ms;  /* post-cycle cooldown (handled in Swift layer) */
+    double cooldown_ms;  /* time after a reported gesture in which another one waits;
+                            0 = every recognised gesture is reported at once */
 } cg_motion_gate_config;
 
 /* Phase-2 holds-mode parameters. */
@@ -105,7 +106,11 @@ typedef enum cg_decision_event_kind {
     CG_EVENT_CYCLE_SKIPPED     = 2, /* reason: cg_cycle_skip_reason — no Phase 3 ran */
     CG_EVENT_HOLD_COMPLETED    = 3, /* reason: cg_prefix_action */
     CG_EVENT_PHASE3_PREDICTION = 4, /* reason: 0 */
-    CG_EVENT_COMMIT_FIRED      = 5  /* reason: cg_commit_gate */
+    CG_EVENT_COMMIT_FIRED      = 5, /* reason: cg_commit_gate */
+    /* The cooldown, shared by both hands. A replay does not compare these. */
+    CG_EVENT_COOLDOWN_STARTED   = 6, /* a gesture was reported; reason: 0 */
+    CG_EVENT_COOLDOWN_EXPIRED   = 7, /* slot and gesture_id: what opened the window; reason: 0 */
+    CG_EVENT_GESTURE_SUPPRESSED = 8  /* a gesture is never reported; reason: cg_suppress_reason */
 } cg_decision_event_kind;
 
 typedef enum cg_cycle_end_reason {
@@ -141,6 +146,12 @@ typedef enum cg_prefix_action {
     CG_PREFIX_IDLE_COMMIT        = 7
 } cg_prefix_action;
 
+typedef enum cg_suppress_reason {
+    CG_SUPPRESS_REPLACED       = 0, /* a later gesture in the same window took its place */
+    CG_SUPPRESS_OTHER_HAND     = 1, /* the gesture that opened the window, from the other hand */
+    CG_SUPPRESS_COOLDOWN_RESET = 2  /* it was waiting at cg_recognizer_reset_cooldown */
+} cg_suppress_reason;
+
 /* A discrete decision. Fields not listed for an event's kind are zero / NULL.
  * All pointers are valid only for the duration of the callback. */
 typedef struct cg_decision_event {
@@ -158,7 +169,8 @@ typedef struct cg_decision_event {
     int    n_observed;
 
     /* HOLD_COMPLETED: pose confidence. PHASE3_PREDICTION: confidence of
-     * top_gesture_id, emitted or not, 0 when the model had no candidate. */
+     * top_gesture_id, emitted or not, 0 when the model had no candidate.
+     * COOLDOWN_STARTED, GESTURE_SUPPRESSED: confidence of gesture_id. */
     float  confidence;
     /* HOLD_COMPLETED: confidence >= tau_pose_confidence.
      * PHASE3_PREDICTION: a gesture was emitted. */
@@ -166,7 +178,7 @@ typedef struct cg_decision_event {
 
     /* PHASE3_PREDICTION */
     int         restricted;     /* 1 = masked argmax over candidate_ids, 0 = unrestricted */
-    const char* gesture_id;     /* emitted gesture, "" when none */
+    const char* gesture_id;     /* emitted gesture, "" when none; also set by the cooldown events */
     const char* top_gesture_id; /* the model's best candidate, emitted or not, "" when none */
 
     /* PHASE3_PREDICTION (restricted) and COMMIT_FIRED */
@@ -176,6 +188,11 @@ typedef struct cg_decision_event {
     /* COMMIT_FIRED: the pending deadlines at the moment it fired */
     double commit_deadline;
     double min_buffer_deadline;
+
+    /* COOLDOWN_STARTED, GESTURE_SUPPRESSED: when the gesture was recognised */
+    double detected_at;
+    double cooldown_sec;        /* COOLDOWN_STARTED: the length of the window */
+    const char* replaced_by;    /* GESTURE_SUPPRESSED: the later gesture's id, "" when none */
 } cg_decision_event;
 
 /* Stable lowercase names for logs and files, e.g. "cycle_ended", "low_energy".
@@ -200,7 +217,14 @@ void cg_recognizer_destroy(cg_recognizer_ref recognizer);
  * Callbacks
  * ---------------------------------------------------------------------- */
 
-/* Called when a gesture is detected.
+/* Called when a gesture is reported.
+ *
+ * A reported gesture starts a cooldown window of cooldown_ms. A gesture
+ * recognised inside the window waits for its end and is reported by
+ * cg_recognizer_tick_timers; a later one takes its place. The gesture that
+ * started the window is dropped if the other hand makes it too, so a gesture
+ * made with both hands is reported once.
+ *
  * context: opaque pointer forwarded to callback.
  * film:    transient cg_handfilm_ref — valid only for the duration of the call.
  *          Do NOT destroy it; do NOT retain it past the callback.
@@ -276,14 +300,20 @@ void cg_recognizer_process_shot(cg_recognizer_ref    recognizer,
                                  const cg_handshot*   shot,
                                  int                  slot);
 
-/* Tick every hand's T_commit / T_min_buffer timers.
+/* Tick the cooldown and every hand's T_commit / T_min_buffer timers.
  * now: current time (seconds since Unix epoch).
  * Must be called periodically (e.g. every 10 ms) from the same serial queue.
- * Returns 1 if a commit was triggered this tick. */
+ * Returns 1 if a commit was triggered this tick. A gesture that waited for the
+ * end of the cooldown is reported from here too, which does not count. */
 int cg_recognizer_tick_timers(cg_recognizer_ref recognizer, double now);
 
-/* Reset all Phase-1 and Phase-2 state of both hands. */
+/* Reset all Phase-1 and Phase-2 state of both hands. The cooldown continues. */
 void cg_recognizer_reset_gate(cg_recognizer_ref recognizer);
+
+/* Forget the cooldown and drop the gesture that waits for its end. Call it when
+ * the camera stops, because the timers stop with it and the gesture would
+ * otherwise be reported at the next start. */
+void cg_recognizer_reset_cooldown(cg_recognizer_ref recognizer);
 
 /* Enable / disable Phase-1 gate at runtime. */
 void cg_recognizer_set_gate_enabled(cg_recognizer_ref recognizer, int enabled);

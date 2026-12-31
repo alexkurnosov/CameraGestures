@@ -1,10 +1,11 @@
-Copy these two files into this directory before building the demo:
+The four files of one trained model, which must belong together:
 
   gesture_model.tflite  — server-trained Phase-3 gesture MLP
-  gestures.json         — GestureRegistry matching the model's output classes
+  gesture_ids.json      — its gesture names, in the model's output order
+  pose_model.tflite     — server-trained Phase-2 pose MLP
+  pose_manifest.json    — its poses and the gesture templates
 
-These are produced by the Python training server (CameraGestures-server).
-The latest versions live alongside your iOS Training App model.
+tools/cg-pull.sh in CameraGestures-server downloads them into latest/models/.
 
 The hand_landmarker.task is bundled from core/assets/ by the :cameragestures
 Gradle module and does not need to be copied here.
