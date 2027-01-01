@@ -4,6 +4,38 @@ import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
+ * What happens to the gesture that started the cooldown when it is recognised
+ * again during the cooldown. In the order of the C library's values.
+ */
+enum class CooldownRepeatRule {
+    /** Reported when the cooldown ends. */
+    WAIT,
+    /** Never reported. */
+    DROP,
+    /** Never reported, and the cooldown starts again, unless another gesture waits for its end. */
+    RESTART
+}
+
+/** What happens to any other gesture that is recognised during the cooldown. */
+enum class CooldownDifferentRule {
+    /** Reported when the cooldown ends. */
+    WAIT,
+    /** Never reported. */
+    DROP
+}
+
+/**
+ * The cooldown after a reported gesture, which both hands share. Null keeps the
+ * library's default. A length of 0 reports every recognised gesture at once.
+ */
+class CooldownConfig(
+    val lengthMs:  Double? = null,
+    val sameHand:  CooldownRepeatRule? = null,
+    val otherHand: CooldownRepeatRule? = null,
+    val different: CooldownDifferentRule? = null
+)
+
+/**
  * Stage 6 Android binding for HandGestureRecognizing (3-phase pipeline).
  *
  * Thread-safety: all public methods are internally serialised with a lock so that
@@ -32,11 +64,15 @@ class HandGestureRecognizing {
     val isCreated: Boolean get() = handle != 0L
 
     /** Create the recognizer backed by an already-loaded GestureModel. */
-    fun create(model: GestureModel): Boolean {
+    fun create(model: GestureModel, cooldown: CooldownConfig = CooldownConfig()): Boolean {
         if (model.nativeHandle() == 0L) return false
         lock.withLock {
             if (handle != 0L) destroyLocked()
-            handle = RecognizerNative.create(model.nativeHandle())
+            handle = RecognizerNative.create(model.nativeHandle(),
+                                             cooldown.lengthMs ?: -1.0,
+                                             cooldown.sameHand?.ordinal ?: -1,
+                                             cooldown.otherHand?.ordinal ?: -1,
+                                             cooldown.different?.ordinal ?: -1)
         }
         return handle != 0L
     }
@@ -58,7 +94,7 @@ class HandGestureRecognizing {
     }
 
     /**
-     * Advance the cooldown and the T_commit / T_min_buffer timers. Call every
+     * Advance the T_commit / T_min_buffer timers. Call every
      * ~10 ms with [HandsRecognizing.now], which is on the clock of the shots.
      */
     fun tickTimers(nowSeconds: Double) {
@@ -111,7 +147,11 @@ class HandGestureRecognizing {
 internal object RecognizerNative {
     init { System.loadLibrary("cameragestures") }
 
-    @JvmStatic external fun create(modelHandle: Long): Long
+    /** A negative cooldown value keeps the library's default. */
+    @JvmStatic external fun create(
+        modelHandle: Long, cooldownMs: Double,
+        cooldownSameHand: Int, cooldownOtherHand: Int, cooldownDifferent: Int
+    ): Long
     @JvmStatic external fun destroy(handle: Long)
     @JvmStatic external fun processShot(
         handle: Long, landmarks: FloatArray,

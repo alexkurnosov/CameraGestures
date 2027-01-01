@@ -33,9 +33,11 @@ extern "C" {
  * ---------------------------------------------------------------------- */
 
 /* Version 2: motion energy, its thresholds and the buffer limit are in time
- * units. Raise the minimum when older sessions can no longer be read as they are. */
-#define CG_SESSION_FORMAT_VERSION        2
-#define CG_SESSION_MIN_FORMAT_VERSION    2
+ * units. Version 3: the config has the cooldown rules, the cooldown ends at
+ * shot times, and a replay compares it.
+ * Raise the minimum when older sessions can no longer be read as they are. */
+#define CG_SESSION_FORMAT_VERSION        3
+#define CG_SESSION_MIN_FORMAT_VERSION    3
 #define CG_SESSION_DEFAULT_CHUNK_RECORDS 64
 #define CG_SESSION_ABSENT_TRACK          (-1)
 
@@ -177,8 +179,8 @@ int cg_session_recorder_append_telemetry(cg_session_recorder_ref   recorder,
 int cg_session_recorder_append_decision_event(cg_session_recorder_ref  recorder,
                                               const cg_decision_event* event);
 
-/* Appends an event from the platform binding (status changes, gate resets,
- * video events) to events.jsonl as
+/* Appends an event from the platform binding (status changes, gate and cooldown
+ * resets, video events) to events.jsonl as
  *     {"t": timestamp, "source": "binding", "event": event, ...fields}
  * fields_json: a JSON object whose members are added to the line, or NULL.
  * Its "t", "source" and "event" members, if any, are ignored. Binding events
@@ -302,11 +304,11 @@ const char* cg_session_reader_event_json(cg_session_reader_ref reader, size_t i)
  * together for their slots, as the binding does live, and absent shots are
  * fed with slot -1. Timers tick the way
  * the replay rig ticks them:
- *   - after each shot, at that shot's timestamp;
- *   - at each recorded binding "gate_reset" event, at the event's time, and
- *     then the gate is reset. The reset goes before the first shot at or
- *     after the event's time; resets after the last shot are applied at the
- *     end.
+ *   - once before each frame, up to but not including its timestamp;
+ *   - at each recorded binding "gate_reset" and "cooldown_reset" event, at the
+ *     event's time, and then the gate or the cooldown is reset. The reset goes
+ *     before the first shot at or after the event's time; resets after the
+ *     last shot are applied at the end.
  * Nothing ticks after the last input. A live recognizer ticks on the wall
  * clock, which runs ahead of shot timestamps by the landmark detector's
  * processing time, so a device commit fired by T_commit or T_min_buffer
@@ -326,10 +328,13 @@ const char* cg_session_reader_event_json(cg_session_reader_ref reader, size_t i)
  *     commit, a cycle ended by an external reset): the row before it, found
  *     in the recording by timestamp and track, or else the last row at or
  *     before its time.
+ * The cooldown events belong to the last row at or before their time, because
+ * the cooldown is shared by both hands and ends between two shots. They are
+ * compared apart from the other core events, and without "track".
+ *
  * A unit whose events differ marks its first row. Each run of consecutive
  * rows that differ is one divergence. Binding and recorder events are not
- * compared: the replay runs the library only. The library's cooldown events are
- * replayed but not compared, because older sessions have them as binding events.
+ * compared: the replay runs the library only.
  * ---------------------------------------------------------------------------- */
 
 typedef struct cg_session_replay_s* cg_session_replay_ref;
@@ -341,7 +346,7 @@ typedef enum cg_session_divergence_field {
     CG_DIVERGENCE_RAW_ENERGY = 1 << 2, /* raw_energy or its valid flag */
     CG_DIVERGENCE_HOLD       = 1 << 3, /* smoothed energy, its valid flag, or the hold run */
     CG_DIVERGENCE_DEADLINES  = 1 << 4, /* commit_deadline or min_buffer_deadline */
-    CG_DIVERGENCE_EVENTS     = 1 << 5  /* the core events before the row */
+    CG_DIVERGENCE_EVENTS     = 1 << 5  /* the core events of the row */
 } cg_session_divergence_field;
 
 typedef struct cg_session_divergence {

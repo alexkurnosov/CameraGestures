@@ -7,7 +7,7 @@
 //
 // manifest.json, format version 2:
 //   {
-//     "format": "cgsession", "format_version": 2,
+//     "format": "cgsession", "format_version": 3,
 //     "status": "recording" | "complete",
 //     "library_version": "...", "created_at": <epoch s>, "stopped_at": <epoch s> | null,
 //     "chunk_records": 64,

@@ -34,7 +34,7 @@ json readJson(const fs::path& path) {
 
 // The recorded shots in the order they were fed: the order of the telemetry
 // rows. A session cut off by a kill ends at its last complete row.
-std::vector<cg_session_shot> readShots(cg_session_reader_ref reader) {
+std::vector<cg_session_shot> readShots(cg_session_reader_ref reader, bool needs_pts) {
     std::vector<cg_frame_telemetry> rows(cg_session_reader_telemetry_count(reader));
     rows.resize(cg_session_reader_read_telemetry(reader, 0, rows.size(), rows.data()));
     std::vector<cg_session_shot> shots;
@@ -46,7 +46,7 @@ std::vector<cg_session_shot> readShots(cg_session_reader_ref reader) {
         shots.push_back(s);
     }
     if (shots.empty()) fail("the session has no shots");
-    for (size_t i = 0; i < shots.size(); ++i) {
+    for (size_t i = 0; needs_pts && i < shots.size(); ++i) {
         if (!shots[i].has_pts) {
             fail("shot " + std::to_string(i) + " has no capture time (PTS), so its clock cannot be corrected");
         }
@@ -73,7 +73,7 @@ struct BindingEvent {
     json   fields;
 };
 
-std::vector<BindingEvent> bindingEvents(cg_session_reader_ref reader,
+std::vector<BindingEvent> bindingEvents(cg_session_reader_ref reader, bool version1,
                                         const std::vector<cg_session_shot>& shots,
                                         const std::vector<double>& corrected) {
     std::vector<BindingEvent> out;
@@ -81,10 +81,11 @@ std::vector<BindingEvent> bindingEvents(cg_session_reader_ref reader,
         const json j = json::parse(cg_session_reader_event_json(reader, i), nullptr, false);
         // The library and the recorder write their own events again.
         if (!j.is_object() || j.value("source", "") != "binding") continue;
-        // These describe gestures that the old rules recognized.
+        // From before the library had a cooldown. It writes its own.
         const std::string name = j.value("event", "");
         if (name == "cooldown_started" || name == "cooldown_expired" || name == "gesture_suppressed") continue;
-        out.push_back({newTime(j.value("t", 0.0), shots, corrected), j});
+        const double t = j.value("t", 0.0);
+        out.push_back({version1 ? newTime(t, shots, corrected) : t, j});
     }
     std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.t < b.t; });
     return out;
@@ -106,18 +107,21 @@ void applyOverrides(json* base, const json& overrides, const std::string& path) 
     }
 }
 
-// The recorded settings, except the energy thresholds, the run durations and
-// the buffer limit: those take the library's defaults. Overrides come last.
-json newConfig(const json& manifest, const std::string& overrides) {
+// The recorded settings, and the library's defaults for the ones that the
+// session does not have. In version 1 the energy thresholds, the run durations
+// and the buffer limit had other units, so they take the defaults too.
+// Overrides come last.
+json newConfig(const json& manifest, bool version1, const std::string& overrides) {
     if (!manifest.contains("config") || !manifest["config"].is_object()) {
         fail("the session was recorded without a recognizer config");
     }
     json config = cgsession::configToJson(cg_recognizer_default_config(), false);
     json recorded = manifest["config"];
-    recorded.erase("gesture_buffer_size"); // version 1
-    recorded.erase("gesture_buffer_ms");
-    for (const char* key : {"t_open", "k_open_ms", "t_close", "k_close_ms"}) recorded["motion_gate"].erase(key);
-    for (const char* key : {"t_hold", "k_hold_ms", "smooth_k_ms"}) recorded["holds"].erase(key);
+    if (version1) {
+        recorded.erase("gesture_buffer_size");
+        for (const char* key : {"t_open", "k_open_ms", "t_close", "k_close_ms"}) recorded["motion_gate"].erase(key);
+        for (const char* key : {"t_hold", "k_hold_ms", "smooth_k_ms"}) recorded["holds"].erase(key);
+    }
     applyOverrides(&config, recorded, "");
     if (!overrides.empty()) {
         const json o = json::parse(overrides, nullptr, false);
@@ -173,16 +177,18 @@ void convert(const ConvertOptions& options, std::string* warning) {
         }
     }
 
-    const std::vector<cg_session_shot> shots = readShots(reader.get());
+    // Later versions have the right clock.
+    const bool version1 = cg_session_reader_format_version(reader.get()) == 1;
+    const std::vector<cg_session_shot> shots = readShots(reader.get(), version1);
     // The clock of a live session: one calendar reading plus the capture time.
     const double offset = shots.front().shot.timestamp - shots.front().pts;
     std::vector<double> corrected;
-    for (const auto& s : shots) corrected.push_back(s.pts + offset);
-    const std::vector<BindingEvent> events = bindingEvents(reader.get(), shots, corrected);
+    for (const auto& s : shots) corrected.push_back(version1 ? s.pts + offset : s.shot.timestamp);
+    const std::vector<BindingEvent> events = bindingEvents(reader.get(), version1, shots, corrected);
 
     cg_recognizer_config config{};
     bool bypass = false;
-    if (!cgsession::configFromJson(newConfig(manifest, options.config_json), &config, &bypass)) {
+    if (!cgsession::configFromJson(newConfig(manifest, version1, options.config_json), &config, &bypass)) {
         fail("the config is not complete");
     }
 
@@ -209,30 +215,32 @@ void convert(const ConvertOptions& options, std::string* warning) {
     if (provenance.video.has_video) {
         fs::copy_file(fs::path(options.in) / "video.mov", fs::path(options.out) / "video.mov");
         if (provenance.video.has_anchor) {
-            check(cg_session_recorder_set_video_anchor(recorder.get(), provenance.video.anchor_pts,
-                                                       provenance.video.anchor_pts + offset));
+            const auto& video = provenance.video;
+            check(cg_session_recorder_set_video_anchor(
+                recorder.get(), video.anchor_pts, version1 ? video.anchor_pts + offset : video.anchor_timestamp));
         }
     }
 
     // Events go before the first shot at or after their time, and the timers
-    // tick after each shot, the same as in cg_session_replay_run.
+    // tick before each shot, the same as in cg_session_replay_run.
     size_t next_event = 0;
     auto writeEventsUntil = [&](double t) {
         for (; next_event < events.size() && events[next_event].t <= t; ++next_event) {
             const auto& e = events[next_event];
             const std::string name = e.fields.value("event", "");
-            if (name == "gate_reset") {
+            if (name == "gate_reset" || name == "cooldown_reset") {
                 cg_recognizer_tick_timers(recognizer.get(), e.t);
-                cg_recognizer_reset_gate(recognizer.get());
+                if (name == "gate_reset") cg_recognizer_reset_gate(recognizer.get());
+                else                      cg_recognizer_reset_cooldown(recognizer.get());
             }
             check(cg_session_recorder_append_binding_event(recorder.get(), e.t, name.c_str(),
                                                            e.fields.dump().c_str()));
         }
     };
 
-    std::vector<size_t> frame_starts; // the hands of one frame share a PTS
+    std::vector<size_t> frame_starts; // the hands of one frame share a time
     for (size_t i = 0; i < shots.size(); ++i) {
-        if (i == 0 || shots[i].pts != shots[i - 1].pts) frame_starts.push_back(i);
+        if (i == 0 || corrected[i] != corrected[i - 1]) frame_starts.push_back(i);
     }
     const std::vector<bool> keep = keptFrames(frame_starts.size(), options.drop);
     std::unique_ptr<cg_hand_tracker_s, TrackerDestroy> tracker(cg_hand_tracker_create());
@@ -250,11 +258,11 @@ void convert(const ConvertOptions& options, std::string* warning) {
         cg_hand_tracker_assign(tracker.get(), hands.data(), static_cast<int>(hands.size()), slots.data());
 
         writeEventsUntil(corrected[first]);
+        cg_recognizer_tick_timers(recognizer.get(), cgsession::justBefore(corrected[first]));
         size_t hand = 0;
         for (const auto& s : frame) {
             check(cg_session_recorder_record_shot(recorder.get(), &s));
             cg_recognizer_process_shot(recognizer.get(), &s.shot, s.shot.is_absent ? -1 : slots[hand++]);
-            cg_recognizer_tick_timers(recognizer.get(), s.shot.timestamp);
         }
     }
     if (!events.empty()) writeEventsUntil(events.back().t);

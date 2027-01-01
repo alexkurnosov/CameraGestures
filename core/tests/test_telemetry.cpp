@@ -559,3 +559,149 @@ TEST(TwoHands, TimerCommitReportsItsHand) {
     EXPECT_EQ(commits[0].slot, 1);
     for (const auto& e : rec.events) EXPECT_EQ(e.slot, 1) << "event kind " << e.kind;
 }
+
+// ---------------------------------------------------------------------------
+// The cooldown does not depend on the timer ticks
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct CooldownRun {
+    std::vector<std::string> events;  // every cooldown event with its exact time
+    std::vector<std::string> reports; // what the app gets
+};
+
+// Two hands that keep making gestures by T_min_buffer (pose 1) or T_commit
+// (pose 2). tick_sec: the timer interval; 0 = only just before each shot.
+CooldownRun cooldownRun(const CooldownQueue::Rules& rules, int pose_id, double tick_sec) {
+    HandGestureRecognizingConfig cfg = holdsConfig();
+    cfg.motion_gate.cooldown_rules = rules;
+    HandGestureRecognizing r(cfg);
+    PoseOverrideForTesting o = fakePoseModel(pose_id);
+    // The film decides the gesture, so equal films give equal gestures.
+    o.gesture = [](int slot, cg_handfilm_ref film) {
+        cg_handshot last{};
+        cg_handfilm_get_shot(film, cg_handfilm_shot_count(film) - 1, &last);
+        const int frame = static_cast<int>(std::lround(last.timestamp / kDt));
+        return std::string((frame / 20 + slot * (frame / 50)) % 2 ? "x" : "y");
+    };
+    r.setPoseOverrideForTesting(o);
+
+    CooldownRun out;
+    r.on_decision_event = [&](const cg_decision_event& e) {
+        if (e.kind != CG_EVENT_COOLDOWN_STARTED && e.kind != CG_EVENT_COOLDOWN_EXPIRED
+                && e.kind != CG_EVENT_GESTURE_SUPPRESSED) return;
+        out.events.push_back(std::string(cg_decision_event_kind_name(e.kind)) + " "
+            + cg_decision_event_reason_name(e.kind, e.reason) + " " + e.gesture_id + " "
+            + std::to_string(e.slot) + " " + std::to_string(e.timestamp) + " "
+            + std::to_string(e.detected_at));
+    };
+    r.on_gesture = [&](const auto& g) {
+        out.reports.push_back(std::string(g.prediction.gesture_id) + std::to_string(g.slot));
+    };
+
+    Stream a, b;
+    a.move(300, 30.0f);
+    b.still(7).move(293, 30.0f);
+    double tick = a.shots[0].timestamp;
+    for (size_t i = 0; i < a.shots.size(); ++i) {
+        const double t = a.shots[i].timestamp;
+        if (tick_sec > 0) {
+            for (; tick < t; tick += tick_sec) r.tickTimers(tick);
+        }
+        r.tickTimers(std::nextafter(t, 0.0));
+        r.processShot(a.shots[i], 0);
+        r.processShot(b.shots[i], 1);
+    }
+    return out;
+}
+
+} // namespace
+
+TEST(CooldownTicks, TheSameEventsWithATickEvery10msOrOnlyAtEachShot) {
+    for (int pose_id : {1, 2}) {
+        for (int rule = 0; rule < 18; ++rule) {
+            const CooldownQueue::Rules rules{static_cast<cg_cooldown_repeat>(rule % 3),
+                                             static_cast<cg_cooldown_repeat>(rule / 3 % 3),
+                                             static_cast<cg_cooldown_different>(rule / 9)};
+            const CooldownRun fine   = cooldownRun(rules, pose_id, 0.010);
+            const CooldownRun coarse = cooldownRun(rules, pose_id, 0.0);
+            // A repeat that restarts the cooldown leaves one report, so count the events.
+            ASSERT_GT(fine.events.size(), 10u) << "rule " << rule;
+            EXPECT_EQ(fine.events, coarse.events) << "rule " << rule << ", pose " << pose_id;
+            EXPECT_EQ(fine.reports, coarse.reports) << "rule " << rule << ", pose " << pose_id;
+        }
+    }
+}
+
+TEST(CooldownTicks, AWaitingGestureIsReportedByAShotAndNotByATick) {
+    HandGestureRecognizingConfig cfg = holdsConfig();
+    cfg.motion_gate.cooldown_rules.same_hand = CG_COOLDOWN_REPEAT_WAIT;
+    HandGestureRecognizing r(cfg);
+    PoseOverrideForTesting o = fakePoseModel(1);
+    o.gesture = [](int, cg_handfilm_ref) { return std::string("x"); };
+    r.setPoseOverrideForTesting(o);
+    int reports = 0;
+    r.on_gesture = [&](const auto&) { ++reports; };
+    Stream s;
+    s.move(20, 30.0f); // two cycles: one report, and a repeat that waits
+    run(r, s.shots);
+    ASSERT_EQ(reports, 1);
+    r.tickTimers(s.t + 5.0);
+    EXPECT_EQ(reports, 1);
+    r.processShot(absentShot(s.t + 1.0), -1); // the hand is gone, the camera runs
+    EXPECT_EQ(reports, 2);
+}
+
+// ---------------------------------------------------------------------------
+// A hand that is lowered after it held its gesture still
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The reports of a stream in which every cycle is recognised as "x".
+int reportsOf(const Stream& s, cg_cooldown_repeat same_hand = CG_COOLDOWN_REPEAT_RESTART) {
+    HandGestureRecognizingConfig cfg = holdsConfig();
+    cfg.motion_gate.cooldown_rules.same_hand = same_hand;
+    HandGestureRecognizing r(cfg);
+    PoseOverrideForTesting o = fakePoseModel(1);
+    o.gesture = [](int, cg_handfilm_ref) { return std::string("x"); };
+    r.setPoseOverrideForTesting(o);
+    int reports = 0;
+    r.on_gesture = [&](const auto&) { ++reports; };
+    run(r, s.shots);
+    return reports;
+}
+
+// A raise comes to rest, so its pose matches. Then the hand is held still for
+// 3 s, and the cooldown ends.
+Stream raised() {
+    Stream s;
+    s.move(8, 100.0f).move(10, 30.0f).still(90);
+    return s;
+}
+
+} // namespace
+
+TEST(CooldownLoweredHand, IsNotReportedAgain) {
+    EXPECT_EQ(reportsOf(raised()), 1);
+    Stream out_of_view = raised();
+    out_of_view.move(10, 100.0f).absent(15);
+    EXPECT_EQ(reportsOf(out_of_view), 1);
+    EXPECT_EQ(reportsOf(out_of_view, CG_COOLDOWN_REPEAT_WAIT),
+              reportsOf(raised(), CG_COOLDOWN_REPEAT_WAIT) + 1);
+}
+
+TEST(CooldownLoweredHand, ANewGestureOfTheSameHandIsReported) {
+    Stream pose_matched = raised();
+    pose_matched.move(8, 100.0f).move(10, 30.0f).absent(15);
+    EXPECT_EQ(reportsOf(pose_matched), 2);
+
+    Stream left_the_view = raised();
+    left_the_view.absent(15).move(10, 100.0f).absent(15);
+    EXPECT_EQ(reportsOf(left_the_view), 2);
+
+    Stream lowered_in_view = raised(); // then raised again
+    lowered_in_view.move(10, 100.0f).still(60).move(10, 100.0f).absent(15);
+    EXPECT_EQ(reportsOf(lowered_in_view), 2);
+}

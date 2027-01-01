@@ -8,6 +8,7 @@
 #include "HandTracker.hpp"
 #include "CameraGestures/Types.h"
 #include "CameraGestures/HandGestureRecognizing.h"
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <optional>
@@ -82,6 +83,8 @@ using DecisionEventCallback  = std::function<void(const cg_decision_event&)>;
 struct PoseOverrideForTesting {
     CgPoseManifest manifest;
     std::function<bool(const cg_handshot&, int* pose_id, float* confidence)> predict;
+    // Optional: the gesture of a finished cycle, in place of the gesture model.
+    std::function<std::string(int slot, cg_handfilm_ref film)> gesture;
 };
 
 // --------------------------------------------------------------------------
@@ -91,6 +94,8 @@ struct PendingCommit {
     std::set<std::string> candidate_set;
     double                commit_deadline;   // absolute timestamp (epoch seconds)
     double                min_buffer_deadline; // 0 if already satisfied
+
+    double dueAt() const { return std::max(commit_deadline, min_buffer_deadline); }
 };
 
 // --------------------------------------------------------------------------
@@ -123,10 +128,11 @@ public:
     // ends the cycle of any hand unseen for longer than kHandLostSec. A shot
     // that is not later than the hand's last one is ignored, because some
     // training films repeat a timestamp.
-    // Fires on_gesture synchronously if a gesture is detected outside a cooldown.
+    // It also ends a cooldown that is over by the shot's time.
+    // Fires on_gesture synchronously when a gesture is reported.
     void processShot(const cg_handshot& shot, int slot);
 
-    // Tick the cooldown and every hand's T_commit / T_min_buffer timers. Must be called by the
+    // Tick every hand's T_commit / T_min_buffer timers. Must be called by the
     // platform layer at regular intervals (e.g. every ~10 ms on the serial
     // queue). Returns true if a commit was fired.
     bool tickTimers(double now);
@@ -165,6 +171,11 @@ private:
         // Non-null while T_commit / T_min_buffer is pending.
         std::optional<PendingCommit> pending_commit;
 
+        // The last gesture recognised from this hand since it came into view,
+        // and how often the gate has opened since. Both for the cooldown.
+        std::string last_gesture;
+        int         openings_since_gesture = 0;
+
         bool   seen           = false; // a shot arrived since the hand was last lost
         double last_shot_time = 0.0;
     };
@@ -201,9 +212,11 @@ private:
                              cg_commit_gate gate, double now,
                              double commit_deadline = 0.0, double min_buffer_deadline = 0.0);
     void recognizeRestricted(int slot, cg_handfilm_ref film,
-                             const std::set<std::string>& candidates, double now);
-    void recognizeUnrestricted(int slot, cg_handfilm_ref film, double now);
+                             const std::set<std::string>& candidates,
+                             double now, double gesture_time);
+    void recognizeUnrestricted(int slot, cg_handfilm_ref film, double now, double gesture_time);
     // Reports the gesture, or holds or drops it inside a cooldown window.
+    // now: the gesture's time.
     void submitGesture(int slot, cg_handfilm_ref film, const cg_gesture_prediction& pred,
                        int candidate_set_size, double now);
     void endCooldownIfOver(double now);
@@ -219,6 +232,13 @@ private:
     bool                  poseAvailable() const;
     bool                  predictPose(const cg_handshot& shot, int* pose_id, float* confidence);
     const CgPoseManifest* poseManifest() const;
+
+    // Gesture model access, with the same override. candidates is NULL for an
+    // unrestricted prediction. Threshold 0, so a rejected prediction can report
+    // its best candidate.
+    bool gestureAvailable() const;
+    bool predictGesture(int slot, cg_handfilm_ref film,
+                        const std::vector<const char*>* candidates, cg_gesture_prediction* pred);
 
     // Telemetry emission; no-ops when the corresponding callback is unset.
     void reportFrameTelemetry(const cg_handshot& shot, int slot);

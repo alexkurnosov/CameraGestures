@@ -69,16 +69,18 @@
 //
 // --convert runs a recorded session through this library and writes the result
 //   as a session of the current format version. It reads outdated versions too.
-//   - Shot times are computed again from the PTS, as the first shot's time plus
-//     the difference in PTS. A session without PTS is refused.
-//   - The energy thresholds, the run durations and the buffer limit are the
-//     library's defaults. All other settings are the recorded ones. --config
-//     overrides any of them, in the layout of "config" in manifest.json, e.g.
-//     {"motion_gate": {"t_open": 20}, "gesture_buffer_ms": 1500}.
+//   - The settings are the recorded ones. A setting that the session does not
+//     have, such as the cooldown rules before version 3, takes the library's
+//     default. --config overrides any of them, in the layout of "config" in
+//     manifest.json, e.g. {"motion_gate": {"t_open": 20}, "gesture_buffer_ms": 1500}.
+//   - Version 1 only: shot times are computed again from the PTS, as the first
+//     shot's time plus the difference in PTS, and a session without PTS is
+//     refused. The energy thresholds, the run durations and the buffer limit
+//     are the library's defaults.
 //   - Binding events are kept, at the same place between the shots around them,
-//     except cooldown and suppressed gesture events, which describe gestures of
-//     the old rules. The library writes its own, and the recorder writes its
-//     own capture_degraded events again.
+//     except cooldown and suppressed gesture events. The iOS binding wrote
+//     those before the library had a cooldown. The library and the recorder write
+//     their own events again.
 //   - The video is copied. The manifest names the original in
 //     provenance.extra.converted_from.
 //   - --drop removes whole frames before the hands get their slots, to compare
@@ -109,6 +111,7 @@
 
 #include "CameraGestures/CameraGestures.h"
 #include "SessionConvert.hpp"
+#include "SessionInternal.hpp"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <iostream>
@@ -838,7 +841,7 @@ int main(int argc, char** argv) {
 
     // Per-film (or per-pair) replay: push shots one at a time, then check for a
     // result. Because the replay rig is offline (no timer-based T_commit), we
-    // tick timers with synthetic timestamps after each shot.
+    // tick timers with synthetic timestamps before each shot.
     const size_t step = args.pair_tracks ? 2 : 1;
     double next_start = 0.0; // --session-out: where the next film starts on the timeline
     for (size_t fi = 0; fi < args.film_paths.size(); fi += step) {
@@ -919,6 +922,9 @@ int main(int argc, char** argv) {
         double last_ts = 0.0;
         for (size_t k = 0; k < feed.size(); ++k) {
             const auto& [shot, track] = feed[k];
+            if (k == 0 || shot.timestamp != last_ts) {
+                cg_recognizer_tick_timers(rec, cgsession::justBefore(shot.timestamp));
+            }
             last_ts = shot.timestamp;
             if (sink.recorder) {
                 cg_session_shot ss{};
@@ -929,8 +935,6 @@ int main(int argc, char** argv) {
                 sink.track = ss.track_index;
             }
             cg_recognizer_process_shot(rec, &shot, slots[k]);
-            // Tick timers at each shot timestamp.
-            cg_recognizer_tick_timers(rec, shot.timestamp);
         }
         // Final tick after the film to flush pending commits: far future
         // normally, +1 s on a session timeline (see --session-out).

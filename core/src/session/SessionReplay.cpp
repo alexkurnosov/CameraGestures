@@ -118,22 +118,42 @@ std::vector<size_t> unitsOf(const std::vector<cg_frame_telemetry>& rows) {
     return unit;
 }
 
-// Cooldown events are shown but not compared: sessions recorded before the
-// library had a cooldown do not have them as core events.
+// The core events of one unit, as compared.
+struct UnitEvents {
+    std::vector<json> hand;     // in order
+    std::vector<json> cooldown; // in order among themselves only
+};
+
+// Cooldown events belong to no hand. The one that ends the cooldown is made by
+// the next shot, and carries the time at which the cooldown ended. So they are
+// placed by time alone, and compared apart from the events around them.
 bool isCooldownEvent(const std::string& name) {
     return name == cg_decision_event_kind_name(CG_EVENT_COOLDOWN_STARTED)
         || name == cg_decision_event_kind_name(CG_EVENT_COOLDOWN_EXPIRED)
         || name == cg_decision_event_kind_name(CG_EVENT_GESTURE_SUPPRESSED);
 }
 
+size_t lastRowAt(const std::vector<cg_frame_telemetry>& rows, double t) {
+    const auto after = std::upper_bound(rows.begin(), rows.end(), t,
+        [](double time, const cg_frame_telemetry& row) { return time < row.timestamp; });
+    return after == rows.begin() ? 0 : after - rows.begin() - 1;
+}
+
+json comparableCooldown(json j) {
+    j.erase("t");
+    j.erase("track");
+    return j;
+}
+
 // The replay's recognizer callbacks. An event made by a shot belongs to that
 // shot's row; one fired by a timer or a reset belongs to the row before it.
 struct Sink {
-    cg_session_replay_s*           out;
-    const std::vector<size_t>*     unit_of;
-    std::vector<std::vector<json>> units;
-    int                            track   = CG_SESSION_ABSENT_TRACK; // last fed shot's
-    bool                           in_shot = false;
+    cg_session_replay_s*                   out;
+    const std::vector<cg_frame_telemetry>* recorded;
+    const std::vector<size_t>*             unit_of;
+    std::vector<UnitEvents>                units;
+    int                                    track   = CG_SESSION_ABSENT_TRACK; // last fed shot's
+    bool                                   in_shot = false;
 };
 
 void onRow(void* ctx, const cg_frame_telemetry* row) {
@@ -146,24 +166,31 @@ void onRow(void* ctx, const cg_frame_telemetry* row) {
 void onEvent(void* ctx, const cg_decision_event* event) {
     auto* s = static_cast<Sink*>(ctx);
     std::string line = decisionEventLine(*event, s->track);
-    if (!isCooldownEvent(cg_decision_event_kind_name(event->kind))) {
+    if (isCooldownEvent(cg_decision_event_kind_name(event->kind))) {
+        const size_t row = lastRowAt(*s->recorded, event->timestamp);
+        s->units[(*s->unit_of)[row]].cooldown.push_back(
+            comparableCooldown(json::parse(line, nullptr, false)));
+    } else {
         const size_t rows = s->out->rows.size();
         const size_t row  = s->in_shot ? rows : (rows > 0 ? rows - 1 : 0);
-        s->units[(*s->unit_of)[std::min(row, s->unit_of->size() - 1)]].push_back(comparable(line));
+        s->units[(*s->unit_of)[std::min(row, s->unit_of->size() - 1)]].hand.push_back(comparable(line));
     }
     s->out->events.push_back(std::move(line));
 }
 
-struct BindingReset { double t; };
+struct BindingReset {
+    double t;
+    bool   cooldown; // or else the gate
+};
 
 // Recorded core events, placed into the units of the recorded rows (see the
 // rules in SessionCapture.h).
-std::vector<std::vector<json>> placeRecordedEvents(cg_session_reader_ref reader,
-                                                   const std::vector<cg_frame_telemetry>& rows,
-                                                   const std::vector<size_t>& unit_of,
-                                                   std::vector<BindingReset>* resets) {
+std::vector<UnitEvents> placeRecordedEvents(cg_session_reader_ref reader,
+                                            const std::vector<cg_frame_telemetry>& rows,
+                                            const std::vector<size_t>& unit_of,
+                                            std::vector<BindingReset>* resets) {
     const size_t n = rows.size();
-    std::vector<std::vector<json>> units(n > 0 ? unit_of.back() + 1 : 0);
+    std::vector<UnitEvents> units(n > 0 ? unit_of.back() + 1 : 0);
 
     // Shot-made events come in row order, so each one's row is at or after the
     // previous one's. Events fired outside a shot are placed by time, which
@@ -187,10 +214,15 @@ std::vector<std::vector<json>> placeRecordedEvents(cg_session_reader_ref reader,
         const std::string event  = j.value("event", "");
         const double      t      = j.value("t", 0.0);
         if (source == "binding") {
-            if (event == "gate_reset") resets->push_back({t});
+            if (event == "gate_reset")     resets->push_back({t, false});
+            if (event == "cooldown_reset") resets->push_back({t, true});
             continue;
         }
-        if (source != "core" || n == 0 || isCooldownEvent(event)) continue;
+        if (source != "core" || n == 0) continue;
+        if (isCooldownEvent(event)) {
+            units[unit_of[lastRowAt(rows, t)]].cooldown.push_back(comparableCooldown(std::move(j)));
+            continue;
+        }
         const int         track  = j.value("track", CG_SESSION_ABSENT_TRACK);
         const std::string reason = j.value("reason", "");
 
@@ -225,7 +257,7 @@ std::vector<std::vector<json>> placeRecordedEvents(cg_session_reader_ref reader,
             shot_row = row;
         }
         j.erase("t");
-        units[unit_of[row]].push_back(std::move(j));
+        units[unit_of[row]].hand.push_back(std::move(j));
     }
     return units;
 }
@@ -290,8 +322,7 @@ cg_session_replay_ref cg_session_replay_run(cg_session_reader_ref         reader
 
     const std::vector<size_t> unit_of = unitsOf(recorded);
     std::vector<BindingReset> resets;
-    std::vector<std::vector<json>> recorded_units =
-        placeRecordedEvents(reader, recorded, unit_of, &resets);
+    std::vector<UnitEvents> recorded_units = placeRecordedEvents(reader, recorded, unit_of, &resets);
     if (recorded.empty()) return result.release(); // nothing to replay
 
     cg_recognizer_ref rec = cg_recognizer_create(&cfg, model);
@@ -301,14 +332,15 @@ cg_session_replay_ref cg_session_replay_run(cg_session_reader_ref         reader
         return nullptr;
     }
     cg_recognizer_set_bypass_phase2(rec, bypass);
-    Sink sink{result.get(), &unit_of, std::vector<std::vector<json>>(recorded_units.size())};
+    Sink sink{result.get(), &recorded, &unit_of, std::vector<UnitEvents>(recorded_units.size())};
     cg_recognizer_set_frame_telemetry_callback(rec, onRow, &sink);
     cg_recognizer_set_decision_event_callback(rec, onEvent, &sink);
 
     size_t next_reset = 0;
-    auto applyReset = [&](double t) {
-        cg_recognizer_tick_timers(rec, t);
-        cg_recognizer_reset_gate(rec);
+    auto applyReset = [&](const BindingReset& reset) {
+        cg_recognizer_tick_timers(rec, reset.t);
+        if (reset.cooldown) cg_recognizer_reset_cooldown(rec);
+        else                cg_recognizer_reset_gate(rec);
     };
 
     // The recorded shots, one per row, in row order.
@@ -356,16 +388,20 @@ cg_session_replay_ref cg_session_replay_run(cg_session_reader_ref         reader
     for (size_t i = 0; i < shots.size(); ++i) {
         const cg_session_shot& s = shots[i];
         while (next_reset < resets.size() && resets[next_reset].t <= s.shot.timestamp) {
-            applyReset(resets[next_reset++].t);
+            applyReset(resets[next_reset++]);
+        }
+        // Once per frame, before its shots, as on a device: the timers run ahead
+        // of the shots there, and not between the hands of one frame.
+        if (i == 0 || !sameBits(s.shot.timestamp, shots[i - 1].shot.timestamp)) {
+            cg_recognizer_tick_timers(rec, justBefore(s.shot.timestamp));
         }
         sink.track   = recorded[i].track_index;
         sink.in_shot = true;
         cg_recognizer_process_shot(rec, &s.shot, slots[i]);
         sink.in_shot = false;
-        cg_recognizer_tick_timers(rec, s.shot.timestamp);
         ++fed;
     }
-    while (next_reset < resets.size()) applyReset(resets[next_reset++].t);
+    while (next_reset < resets.size()) applyReset(resets[next_reset++]);
 
     cg_recognizer_destroy(rec);
     if (model) cg_gesture_model_destroy(model);
@@ -376,13 +412,17 @@ cg_session_replay_ref cg_session_replay_run(cg_session_reader_ref         reader
     const size_t last_unit = unit_of[fed - 1];
     for (size_t u = last_unit + 1; u < recorded_units.size(); ++u) {
         auto& last = recorded_units[last_unit];
-        last.insert(last.end(), recorded_units[u].begin(), recorded_units[u].end());
+        const auto& unit = recorded_units[u];
+        last.hand.insert(last.hand.end(), unit.hand.begin(), unit.hand.end());
+        last.cooldown.insert(last.cooldown.end(), unit.cooldown.begin(), unit.cooldown.end());
     }
 
     for (size_t i = 0; i < fed; ++i) {
         uint32_t d = rowDifference(result->rows[i], recorded[i]);
         const size_t u = unit_of[i];
-        if ((i == 0 || unit_of[i - 1] != u) && sink.units[u] != recorded_units[u]) {
+        if ((i == 0 || unit_of[i - 1] != u)
+                && (sink.units[u].hand != recorded_units[u].hand
+                    || sink.units[u].cooldown != recorded_units[u].cooldown)) {
             d |= CG_DIVERGENCE_EVENTS;
         }
         if (d == 0) continue;

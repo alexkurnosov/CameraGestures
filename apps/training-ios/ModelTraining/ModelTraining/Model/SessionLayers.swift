@@ -74,17 +74,14 @@ struct SessionLayers: Sendable {
     }
 
     struct Suppressed {
-        /// Nil for a replaced gesture in a session recorded before motion energy
-        /// Stage 5: that event had no slot.
-        let hand: Int?
+        let hand: Int
         /// When the gesture was detected, which is what the mark shows. The event
         /// itself is written later, when another gesture replaces this one.
         let detectedAt: TimeInterval
         let gestureId: String
         let confidence: Float
-        let replacedBy: String
-        /// It waited for the end of a cooldown when the camera stopped.
-        let isDroppedAtStop: Bool
+        /// Why it was never reported, in words.
+        let cause: String
     }
 
     /// The hands with telemetry, by slot.
@@ -114,8 +111,7 @@ struct SessionLayers: Sendable {
                   hasPoseModel: reader.hasPoseModel, start: start)
     }
 
-    /// Recorded or replayed decisions. The cooldown events come from the library,
-    /// or from the binding in sessions recorded before motion energy Stage 7.
+    /// Recorded or replayed decisions.
     init(rows sourceRows: [SessionTelemetryRow], events: [SessionEvent],
          config: SessionRecognizerConfig?, hasPoseModel: Bool, start: TimeInterval) {
         self.config = config
@@ -195,24 +191,32 @@ struct SessionLayers: Sendable {
                               candidates: $0.fields["candidates"] as? [String] ?? [])
         }
         suppressed = named("gesture_suppressed").map {
-            Suppressed(hand: $0.fields["slot"] as? Int,
+            Suppressed(hand: hand($0),
                        detectedAt: number($0, "detected_at") - start,
                        gestureId: text($0, "gesture_id"),
                        confidence: Float(number($0, "confidence")),
-                       replacedBy: text($0, "replaced_by"),
-                       isDroppedAtStop: $0.reason == "cooldown_reset")
+                       cause: Self.cause($0))
         }.sorted { $0.detectedAt < $1.detectedAt }
 
-        let marks = events.filter { $0.name == "cooldown_started" || $0.name == "cooldown_expired" }
+        let marks = events.filter { ["cooldown_started", "cooldown_expired", "cooldown_reset"].contains($0.name) }
                           .sorted { $0.timestamp < $1.timestamp }
         cooldowns = marks.indices.compactMap { i in
             guard marks[i].name == "cooldown_started" else { return nil }
-            // A cooldown the recognizer gave up on has no expiry event, so its
-            // own duration caps the window.
-            let cap = marks[i].timestamp + number(marks[i], "duration")
-            let end = i + 1 < marks.count ? min(marks[i + 1].timestamp, cap) : cap
-            return Cooldown(start: relative(marks[i]), end: end - start,
+            // A repeated gesture can start the cooldown again, so its duration
+            // does not say when it ended.
+            let end = i + 1 < marks.count ? relative(marks[i + 1]) : sessionEnd
+            return Cooldown(start: relative(marks[i]), end: end,
                             gestureId: text(marks[i], "gesture_id"))
+        }
+    }
+
+    private static func cause(_ event: SessionEvent) -> String {
+        switch event.reason {
+        case "same_gesture_same_hand":  return "repeat from the same hand"
+        case "same_gesture_other_hand": return "repeat from the other hand"
+        case "different_gesture":       return "different gesture in the cooldown"
+        case "cooldown_reset":          return "the camera stopped"
+        default:                        return "replaced by \(event.fields["replaced_by"] as? String ?? "")"
         }
     }
 

@@ -2,6 +2,7 @@
 #include "CameraGestures/Types.h"
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
 #include <utility>
 
 namespace {
@@ -45,7 +46,7 @@ std::vector<const char*> cStrings(const std::set<std::string>& ids) {
 // ---------------------------------------------------------------------------
 
 HandGestureRecognizing::HandGestureRecognizing(const HandGestureRecognizingConfig& cfg)
-    : config_(cfg), cooldown_(cfg.motion_gate.cooldown_ms / 1000.0) {
+    : config_(cfg), cooldown_(cfg.motion_gate.cooldown_ms / 1000.0, cfg.motion_gate.cooldown_rules) {
     for (int i = 0; i < HandTracker::kSlots; ++i) {
         Hand& hand = hands_[i];
         hand.slot = i;
@@ -96,6 +97,7 @@ void HandGestureRecognizing::processShot(const cg_handshot& shot, int slot) {
     frame_          = FrameScratch{};
     last_shot_time_ = shot.timestamp;
     if (slot >= HandTracker::kSlots) slot = -1;
+    endCooldownIfOver(shot.timestamp);
 
     if (config_.gate_enabled) {
         // A shot, not a timer tick, ends a lost hand's cycle, so a replay that
@@ -123,9 +125,15 @@ void HandGestureRecognizing::processShot(const cg_handshot& shot, int slot) {
 }
 
 bool HandGestureRecognizing::tickTimers(double now) {
-    endCooldownIfOver(now);
+    // The earlier deadline first, so the cooldown gets the gestures in order.
+    static_assert(HandTracker::kSlots == 2);
+    std::array<Hand*, 2> order{&hands_[0], &hands_[1]};
+    const auto &first = hands_[0].pending_commit, &second = hands_[1].pending_commit;
+    if (first && second && second->dueAt() < first->dueAt()) std::swap(order[0], order[1]);
+
     bool fired = false;
-    for (auto& hand : hands_) {
+    for (Hand* next : order) {
+        Hand& hand = *next;
         if (!hand.pending_commit) continue;
         if (hand.already_committed) { hand.pending_commit.reset(); continue; }
 
@@ -156,6 +164,7 @@ void HandGestureRecognizing::resetGateState() {
         }
         resetHand(hand);
         hand.seen = false;
+        hand.last_gesture.clear();
         reportGateUpdate(hand);
     }
 }
@@ -183,6 +192,7 @@ void HandGestureRecognizing::loseHand(Hand& hand, double now) {
     hand.energy.reset();
     const bool was_open = hand.gate->state() == MotionGateState::open;
     handleGateEvent(hand, hand.gate->loseHand(), now);
+    hand.last_gesture.clear(); // after the cycle that ended with the hand
     if (was_open) reportGateUpdate(hand);
 }
 
@@ -227,6 +237,7 @@ void HandGestureRecognizing::handleGateEvent(Hand& hand, MotionGate::Event event
         ev.slot      = hand.slot;
         ev.timestamp = now;
         reportEvent(ev);
+        ++hand.openings_since_gesture;
         hand.cycle_buffer.clear();
         hand.gate_open_time    = now;
         hand.already_committed = false;
@@ -263,7 +274,7 @@ void HandGestureRecognizing::handleCycleEnd(Hand& hand, std::vector<cg_handshot>
         return;
     }
 
-    if (buffer.empty() || !model_ || !model_->isLoaded()) {
+    if (buffer.empty() || !gestureAvailable()) {
         skip.reason = buffer.empty() ? CG_CYCLE_SKIP_EMPTY_BUFFER : CG_CYCLE_SKIP_NO_MODEL;
         reportEvent(skip);
         return;
@@ -289,12 +300,12 @@ void HandGestureRecognizing::handleCycleEnd(Hand& hand, std::vector<cg_handshot>
         hand.cycle_buffer.clear();
 
         if (candidate_set && !bypass_phase2) {
-            recognizeRestricted(hand.slot, film, *candidate_set, now);
+            recognizeRestricted(hand.slot, film, *candidate_set, now, now);
         } else {
-            recognizeUnrestricted(hand.slot, film, now);
+            recognizeUnrestricted(hand.slot, film, now, now);
         }
     } else {
-        recognizeUnrestricted(hand.slot, film, now);
+        recognizeUnrestricted(hand.slot, film, now, now);
     }
 
     cg_handfilm_destroy(film);
@@ -477,7 +488,7 @@ void HandGestureRecognizing::triggerPhase3Commit(Hand& hand,
     }
     hand.gate->reset();
 
-    if (buffer.empty() || !model_ || !model_->isLoaded()) {
+    if (buffer.empty() || !gestureAvailable()) {
         cg_decision_event skip{};
         skip.kind         = CG_EVENT_CYCLE_SKIPPED;
         skip.slot         = hand.slot;
@@ -488,11 +499,14 @@ void HandGestureRecognizing::triggerPhase3Commit(Hand& hand,
         return;
     }
 
+    // A timer's gesture counts from its deadline, not from the tick that fired it.
+    const double gesture_time =
+        gate == CG_COMMIT_IMMEDIATE ? now : std::max(commit_deadline, min_buffer_deadline);
     cg_handfilm_ref film = makeFilm(buffer);
     if (bypass_phase2) {
-        recognizeUnrestricted(hand.slot, film, now);
+        recognizeUnrestricted(hand.slot, film, now, gesture_time);
     } else {
-        recognizeRestricted(hand.slot, film, candidate_set, now);
+        recognizeRestricted(hand.slot, film, candidate_set, now, gesture_time);
     }
     cg_handfilm_destroy(film);
 }
@@ -502,21 +516,16 @@ void HandGestureRecognizing::triggerPhase3Commit(Hand& hand,
 // ---------------------------------------------------------------------------
 
 void HandGestureRecognizing::recognizeRestricted(
-        int slot, cg_handfilm_ref film, const std::set<std::string>& candidates, double now) {
-    if (!model_) return;
-
+        int slot, cg_handfilm_ref film, const std::set<std::string>& candidates,
+        double now, double gesture_time) {
     float tau = config_.confidence_threshold;
     if (config_.holds.has_value()) tau = config_.holds->tau_phase3_confidence;
 
     std::vector<const char*> c_ids = cStrings(candidates);
 
-    // Threshold 0 so a rejected prediction can report its best candidate, with
-    // the threshold applied here. The inference still runs once.
+    // The threshold is applied here. The inference still runs once.
     cg_gesture_prediction pred{};
-    int found = model_->classifyRestricted(film,
-                                           c_ids.data(),
-                                           static_cast<int>(c_ids.size()),
-                                           0.0f, &pred);
+    bool found = predictGesture(slot, film, &c_ids, &pred);
     bool ok = found && pred.confidence >= tau;
 
     cg_decision_event ev{};
@@ -533,14 +542,13 @@ void HandGestureRecognizing::recognizeRestricted(
     ev.n_candidates  = static_cast<int>(c_ids.size());
     reportEvent(ev);
 
-    if (ok) submitGesture(slot, film, pred, static_cast<int>(candidates.size()), now);
+    if (ok) submitGesture(slot, film, pred, static_cast<int>(candidates.size()), gesture_time);
 }
 
-void HandGestureRecognizing::recognizeUnrestricted(int slot, cg_handfilm_ref film, double now) {
-    if (!model_) return;
-    // Threshold 0 for the same reason as in recognizeRestricted.
+void HandGestureRecognizing::recognizeUnrestricted(int slot, cg_handfilm_ref film,
+                                                   double now, double gesture_time) {
     cg_gesture_prediction pred{};
-    int found = model_->classify(film, 0.0f, &pred);
+    bool found = predictGesture(slot, film, nullptr, &pred);
     bool ok = found && pred.confidence >= config_.confidence_threshold;
 
     cg_decision_event ev{};
@@ -555,7 +563,7 @@ void HandGestureRecognizing::recognizeUnrestricted(int slot, cg_handfilm_ref fil
     ev.confidence     = found ? pred.confidence : 0.0f;
     reportEvent(ev);
 
-    if (ok) submitGesture(slot, film, pred, -1, now);
+    if (ok) submitGesture(slot, film, pred, -1, gesture_time);
 }
 
 // ---------------------------------------------------------------------------
@@ -565,24 +573,42 @@ void HandGestureRecognizing::recognizeUnrestricted(int slot, cg_handfilm_ref fil
 void HandGestureRecognizing::submitGesture(int slot, cg_handfilm_ref film,
                                            const cg_gesture_prediction& pred,
                                            int candidate_set_size, double now) {
+    // A hand that holds its gesture still is not recognised again until it is
+    // lowered. That movement matches no pose, but the gesture model has to
+    // answer, and often gives the same gesture.
+    Hand& hand = hands_[slot];
+    const bool pose_matched = candidate_set_size >= 0;
+    const bool lowered = !pose_matched && !bypass_phase2 && hand.prefix_matcher && poseAvailable()
+                      && hand.openings_since_gesture == 1 && hand.last_gesture == pred.gesture_id;
+    // A hand is lowered once; its next movement is a new gesture.
+    hand.last_gesture           = lowered ? "" : pred.gesture_id;
+    hand.openings_since_gesture = 0;
+
     if (cooldown_.cooldownSec() > 0.0) {
         endCooldownIfOver(now);
 
-        CooldownQueue::Gesture gesture{pred, {}, candidate_set_size, slot, now};
+        CooldownQueue::Gesture gesture{pred, {}, candidate_set_size, slot, now, lowered};
         gesture.shots.resize(cg_handfilm_shot_count(film));
         for (size_t i = 0; i < gesture.shots.size(); ++i) {
             cg_handfilm_get_shot(film, i, &gesture.shots[i]);
         }
         std::optional<CooldownQueue::Gesture> replaced;
-        switch (cooldown_.submit(std::move(gesture), now, &replaced)) {
+        const auto submission = cooldown_.submit(std::move(gesture), now, &replaced);
+        if (replaced) reportSuppressed(*replaced, CG_SUPPRESS_REPLACED, pred.gesture_id, now);
+        switch (submission) {
         case CooldownQueue::Submission::emit:
             reportCooldownStarted(pred, slot, now, now);
             break;
         case CooldownQueue::Submission::queued:
-            if (replaced) reportSuppressed(*replaced, CG_SUPPRESS_REPLACED, pred.gesture_id, now);
             return;
-        case CooldownQueue::Submission::dropped:
+        case CooldownQueue::Submission::dropped_same_hand:
+            reportSuppressed(gesture, CG_SUPPRESS_SAME_HAND, "", now);
+            return;
+        case CooldownQueue::Submission::dropped_other_hand:
             reportSuppressed(gesture, CG_SUPPRESS_OTHER_HAND, "", now);
+            return;
+        case CooldownQueue::Submission::dropped_different:
+            reportSuppressed(gesture, CG_SUPPRESS_DIFFERENT, "", now);
             return;
         }
     }
@@ -590,24 +616,28 @@ void HandGestureRecognizing::submitGesture(int slot, cg_handfilm_ref film,
 }
 
 void HandGestureRecognizing::endCooldownIfOver(double now) {
-    if (!cooldown_.windowOver(now)) return;
+    // A held gesture starts the next window, which can be over as well after a
+    // gap between shots.
+    while (cooldown_.windowOver(now)) {
+        const double      end    = cooldown_.windowEnd(); // expire() changes these
+        const std::string opener = cooldown_.openerId();
 
-    cg_decision_event ev{};
-    ev.kind       = CG_EVENT_COOLDOWN_EXPIRED;
-    ev.slot       = cooldown_.openerSlot();
-    ev.timestamp  = now;
-    const std::string opener = cooldown_.openerId(); // expire() changes it
-    ev.gesture_id = opener.c_str();
+        cg_decision_event ev{};
+        ev.kind       = CG_EVENT_COOLDOWN_EXPIRED;
+        ev.slot       = cooldown_.openerSlot();
+        ev.timestamp  = end;
+        ev.gesture_id = opener.c_str();
 
-    auto held = cooldown_.expire(now);
-    reportEvent(ev);
-    if (!held) return;
+        auto held = cooldown_.expire();
+        reportEvent(ev);
+        if (!held) return;
 
-    reportCooldownStarted(held->prediction, held->slot, held->detected_at, now);
-    if (!on_gesture) return;
-    cg_handfilm_ref film = makeFilm(held->shots);
-    on_gesture({held->prediction, film, held->candidate_set_size, held->slot});
-    cg_handfilm_destroy(film);
+        reportCooldownStarted(held->prediction, held->slot, held->detected_at, end);
+        if (!on_gesture) continue;
+        cg_handfilm_ref film = makeFilm(held->shots);
+        on_gesture({held->prediction, film, held->candidate_set_size, held->slot});
+        cg_handfilm_destroy(film);
+    }
 }
 
 void HandGestureRecognizing::resetCooldown() {
@@ -672,6 +702,25 @@ bool HandGestureRecognizing::predictPose(const cg_handshot& shot,
                                          int* pose_id, float* confidence) {
     if (pose_override_) return pose_override_->predict(shot, pose_id, confidence);
     return model_->predictPose(shot, pose_id, confidence) != 0;
+}
+
+bool HandGestureRecognizing::gestureAvailable() const {
+    if (pose_override_ && pose_override_->gesture) return true;
+    return model_ && model_->isLoaded();
+}
+
+bool HandGestureRecognizing::predictGesture(int slot, cg_handfilm_ref film,
+                                            const std::vector<const char*>* candidates,
+                                            cg_gesture_prediction* pred) {
+    if (pose_override_ && pose_override_->gesture) {
+        const std::string id = pose_override_->gesture(slot, film);
+        std::snprintf(pred->gesture_id, sizeof pred->gesture_id, "%s", id.c_str());
+        pred->confidence = 1.0f;
+        return true;
+    }
+    if (!candidates) return model_->classify(film, 0.0f, pred) != 0;
+    return model_->classifyRestricted(film, candidates->data(),
+                                      static_cast<int>(candidates->size()), 0.0f, pred) != 0;
 }
 
 const CgPoseManifest* HandGestureRecognizing::poseManifest() const {

@@ -58,8 +58,8 @@ cg_handshot hand(double t, float x, std::mt19937& rng, cg_handedness label) {
     return s;
 }
 
-// A version 1 session with two hands: bursts of movement, rests and absences.
-void recordOldSession(const std::string& bundle, bool with_pts = true) {
+// An old session with two hands: bursts of movement, rests and absences.
+void recordOldSession(const std::string& bundle, bool with_pts = true, int version = 1) {
     std::mt19937 rng(3), clock(4);
     cg_recognizer_config cfg = cg_recognizer_default_config();
     cfg.gate_enabled         = 1;
@@ -78,10 +78,11 @@ void recordOldSession(const std::string& bundle, bool with_pts = true) {
     cg_session_recorder_append_binding_event(r, kWall0 - 1.0, "status_changed", R"({"status":"running"})");
     double before = 0.0;
     for (int f = 0; f < kFrames; ++f) {
-        const double t = wallOf(f, clock);
+        const double t = version == 1 ? wallOf(f, clock) : kWall0 + f / 30.0;
         if (f == kResetFrame) {
             cg_recognizer_reset_gate(rec);
             cg_session_recorder_append_binding_event(r, (before + t) / 2, "gate_reset", R"({"reason":"external"})");
+            cg_session_recorder_append_binding_event(r, (before + t) / 2, "cooldown_reset", nullptr);
         }
         if (f % 100 == 50) {
             cg_session_recorder_append_binding_event(r, t, "cooldown_started", "{}");
@@ -113,11 +114,16 @@ void recordOldSession(const std::string& bundle, bool with_pts = true) {
 
     const fs::path mf = fs::path(bundle) / "manifest.json";
     json m = readJson(mf);
-    m["format_version"] = 1;
+    m["format_version"] = version;
     m["created_at"]     = kWall0;
-    m["config"].erase("gesture_buffer_ms");
-    m["config"]["gesture_buffer_size"]   = 30;
+    for (const char* key : {"cooldown_same_hand", "cooldown_other_hand", "cooldown_different"}) {
+        m["config"]["motion_gate"].erase(key);
+    }
     m["config"]["motion_gate"]["t_open"] = 1.0;
+    if (version == 1) {
+        m["config"].erase("gesture_buffer_ms");
+        m["config"]["gesture_buffer_size"] = 30;
+    }
     writeText(mf, m.dump());
 }
 
@@ -231,6 +237,44 @@ TEST(SessionConvert, OnlyTheEnergyParametersTakeTheDefaults) {
         EXPECT_NE(error.find("config"), std::string::npos) << error;
         EXPECT_FALSE(fs::exists(o.out));
     }
+}
+
+TEST(SessionConvert, AVersion2SessionKeepsItsTimesAndSettings) {
+    ScratchDir tmp;
+    recordOldSession(tmp.path("v2.cgsession"), /*with_pts=*/false, /*version=*/2);
+    ConvertOptions o;
+    o.in  = tmp.path("v2.cgsession");
+    o.out = tmp.path("v3.cgsession");
+    std::string error;
+    ASSERT_TRUE(convert(o, &error)) << error;
+
+    for (const char* file : {"shots/0.bin", "shots/1.bin", "shots/absent.bin"}) {
+        EXPECT_EQ(fs::file_size(fs::path(o.in) / file), fs::file_size(fs::path(o.out) / file)) << file;
+    }
+    const json before = readJson(fs::path(o.in) / "manifest.json");
+    const json after  = readJson(fs::path(o.out) / "manifest.json");
+    EXPECT_EQ(after["format_version"], CG_SESSION_FORMAT_VERSION);
+    EXPECT_EQ(after["time_range"], before["time_range"]);
+    EXPECT_EQ(after["provenance"]["video"]["anchor"], before["provenance"]["video"]["anchor"]);
+    json config = before["config"];
+    config["motion_gate"]["cooldown_same_hand"]  = "restart"; // the library's defaults
+    config["motion_gate"]["cooldown_other_hand"] = "restart";
+    config["motion_gate"]["cooldown_different"]  = "drop";
+    EXPECT_EQ(after["config"], config);
+
+    char err[512] = "";
+    cg_session_reader_ref rd = cg_session_reader_open(o.out.c_str(), err, sizeof(err));
+    ASSERT_NE(rd, nullptr) << err;
+    expectCleanReplay(rd);
+    const double reset_time = kWall0 + ((kResetFrame - 1) / 30.0 + kResetFrame / 30.0) / 2;
+    int resets = 0;
+    for (const json& e : events(rd)) {
+        if (e["event"] != "gate_reset" && e["event"] != "cooldown_reset") continue;
+        ++resets;
+        EXPECT_NEAR(e["t"].get<double>(), reset_time, 1e-6);
+    }
+    EXPECT_EQ(resets, 2);
+    cg_session_reader_close(rd);
 }
 
 TEST(SessionConvert, DroppedFramesLeaveACleanSession) {

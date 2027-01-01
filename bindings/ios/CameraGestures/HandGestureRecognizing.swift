@@ -28,24 +28,57 @@ import CameraGesturesC
 @usableFromInline
 let coreDefaults = cg_recognizer_default_config()
 
+/// What happens to the gesture that started the cooldown when it is recognised
+/// again during the cooldown. Raw values as in the C library.
+public enum CooldownRepeatRule: UInt32 {
+    /// Reported when the cooldown ends.
+    case wait
+    /// Never reported.
+    case drop
+    /// Never reported, and the cooldown starts again, unless another gesture
+    /// waits for its end.
+    case restart
+}
+
+/// What happens to any other gesture that is recognised during the cooldown.
+public enum CooldownDifferentRule: UInt32 {
+    /// Reported when the cooldown ends.
+    case wait
+    /// Never reported.
+    case drop
+}
+
 /// The energy thresholds are in hand sizes per second.
 public struct MotionGateConfig {
     public let tOpen:      Float
     public let kOpenMs:    TimeInterval
     public let tClose:     Float
     public let kCloseMs:   TimeInterval
+    /// Length of the cooldown after a reported gesture. Both hands share it.
     public let cooldownMs: TimeInterval
+    public let cooldownSameHand:  CooldownRepeatRule
+    public let cooldownOtherHand: CooldownRepeatRule
+    public let cooldownDifferent: CooldownDifferentRule
 
     public init(tOpen:      Float        = coreDefaults.motion_gate.t_open,
                 kOpenMs:    TimeInterval = coreDefaults.motion_gate.k_open_ms,
                 tClose:     Float        = coreDefaults.motion_gate.t_close,
                 kCloseMs:   TimeInterval = coreDefaults.motion_gate.k_close_ms,
-                cooldownMs: TimeInterval = coreDefaults.motion_gate.cooldown_ms) {
+                cooldownMs: TimeInterval = coreDefaults.motion_gate.cooldown_ms,
+                cooldownSameHand:  CooldownRepeatRule =
+                    CooldownRepeatRule(rawValue: coreDefaults.motion_gate.cooldown_same_hand.rawValue)!,
+                cooldownOtherHand: CooldownRepeatRule =
+                    CooldownRepeatRule(rawValue: coreDefaults.motion_gate.cooldown_other_hand.rawValue)!,
+                cooldownDifferent: CooldownDifferentRule =
+                    CooldownDifferentRule(rawValue: coreDefaults.motion_gate.cooldown_different.rawValue)!) {
         self.tOpen      = tOpen
         self.kOpenMs    = kOpenMs
         self.tClose     = tClose
         self.kCloseMs   = kCloseMs
         self.cooldownMs = cooldownMs
+        self.cooldownSameHand  = cooldownSameHand
+        self.cooldownOtherHand = cooldownOtherHand
+        self.cooldownDifferent = cooldownDifferent
     }
 
     public static let defaultConfig = MotionGateConfig()
@@ -577,6 +610,9 @@ public class HandGestureRecognizing {
             c.motion_gate.t_close    = mg.tClose
             c.motion_gate.k_close_ms = mg.kCloseMs
             c.motion_gate.cooldown_ms = mg.cooldownMs
+            c.motion_gate.cooldown_same_hand  = cg_cooldown_repeat(rawValue: mg.cooldownSameHand.rawValue)
+            c.motion_gate.cooldown_other_hand = cg_cooldown_repeat(rawValue: mg.cooldownOtherHand.rawValue)
+            c.motion_gate.cooldown_different  = cg_cooldown_different(rawValue: mg.cooldownDifferent.rawValue)
         }
         if let h = config.holdsConfig {
             c.holds_enabled              = 1
@@ -758,6 +794,7 @@ public class HandGestureRecognizing {
             guard let self, let ref = self.recognizerRef else { return }
             cg_recognizer_reset_cooldown(ref)
         }
+        recordSessionEvent("cooldown_reset")
     }
 
     // MARK: - Private: helpers

@@ -16,7 +16,10 @@
     },
     "holds_enabled": true,
     "motion_gate": {
-      "cooldown_ms": 1000.0,
+      "cooldown_different": "drop",
+      "cooldown_ms": 0.0,
+      "cooldown_other_hand": "restart",
+      "cooldown_same_hand": "restart",
       "k_close_ms": 310.0,
       "k_open_ms": 105.0,
       "t_close": 10.0,
@@ -25,14 +28,14 @@
     "retain_landmarks_for_review": false
   },
   "counts": {
-    "events": 134,
+    "events": 161,
     "shots": {
       "-1": 167,
       "0": 438
     },
     "telemetry": 605
   },
-  "created_at": 1798238252.705596,
+  "created_at": 1798830811.035839,
   "files": {
     "events": "events.jsonl",
     "labels": "labels.jsonl",
@@ -40,7 +43,7 @@
     "telemetry": "telemetry.bin"
   },
   "format": "cgsession",
-  "format_version": 2,
+  "format_version": 3,
   "library_version": "0.1.0",
   "model_files": {
     "gesture_ids": {
@@ -85,7 +88,7 @@
     "video": null
   },
   "status": "complete",
-  "stopped_at": 1798238252.731669,
+  "stopped_at": 1798830811.060265,
   "time_range": [
     1776580812.971,
     1776580872.045

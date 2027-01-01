@@ -33,6 +33,9 @@ cg_recognizer_config cg_recognizer_default_config(void) {
     c.motion_gate.t_close     = 10.0f;
     c.motion_gate.k_close_ms  = 310.0;
     c.motion_gate.cooldown_ms = 1000.0;
+    c.motion_gate.cooldown_same_hand  = CG_COOLDOWN_REPEAT_RESTART;
+    c.motion_gate.cooldown_other_hand = CG_COOLDOWN_REPEAT_RESTART;
+    c.motion_gate.cooldown_different  = CG_COOLDOWN_DIFFERENT_DROP;
 
     c.holds.t_hold              = 52.0f;
     c.holds.k_hold_ms           = 145.0;
@@ -136,6 +139,9 @@ HandGestureRecognizingConfig toCppConfig(const cg_recognizer_config& c) {
     cfg.motion_gate.t_close    = c.motion_gate.t_close;
     cfg.motion_gate.k_close_ms = c.motion_gate.k_close_ms;
     cfg.motion_gate.cooldown_ms = c.motion_gate.cooldown_ms;
+    cfg.motion_gate.cooldown_rules = {c.motion_gate.cooldown_same_hand,
+                                      c.motion_gate.cooldown_other_hand,
+                                      c.motion_gate.cooldown_different};
 
     if (c.holds_enabled) {
         HoldsConfig h;
@@ -281,6 +287,8 @@ const char* cg_decision_event_reason_name(int kind, int reason) {
         case CG_SUPPRESS_REPLACED:       return "replaced";
         case CG_SUPPRESS_OTHER_HAND:     return "same_gesture_other_hand";
         case CG_SUPPRESS_COOLDOWN_RESET: return "cooldown_reset";
+        case CG_SUPPRESS_SAME_HAND:      return "same_gesture_same_hand";
+        case CG_SUPPRESS_DIFFERENT:      return "different_gesture";
         }
         break;
     case CG_EVENT_GATE_OPENED:

@@ -1,4 +1,5 @@
 #pragma once
+#include "CooldownQueue.hpp"
 #include "MotionEnergy.hpp"
 #include "CameraGestures/Types.h"
 #include <vector>
@@ -14,6 +15,7 @@ struct MotionGateConfig {
     float  t_close     = 0.0f;
     double k_close_ms  = 0.0;
     double cooldown_ms = 0.0;
+    CooldownQueue::Rules cooldown_rules;
 };
 
 enum class MotionGateState { closed, open };

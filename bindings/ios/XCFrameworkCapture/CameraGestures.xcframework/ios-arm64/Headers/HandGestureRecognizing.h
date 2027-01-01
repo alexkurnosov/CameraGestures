@@ -26,14 +26,33 @@ typedef struct cg_recognizer_s* cg_recognizer_ref;
  *
  * Every duration of a run counts from the frame before the run. */
 
+/* What happens to a gesture recognised during the cooldown. */
+
+/* The gesture that started the cooldown, made again. */
+typedef enum cg_cooldown_repeat {
+    CG_COOLDOWN_REPEAT_WAIT    = 0, /* reported when the cooldown ends */
+    CG_COOLDOWN_REPEAT_DROP    = 1, /* never reported */
+    CG_COOLDOWN_REPEAT_RESTART = 2  /* never reported, and the cooldown starts again, unless
+                                       another gesture waits for its end */
+} cg_cooldown_repeat;
+
+/* Any other gesture. */
+typedef enum cg_cooldown_different {
+    CG_COOLDOWN_DIFFERENT_WAIT = 0, /* reported when the cooldown ends */
+    CG_COOLDOWN_DIFFERENT_DROP = 1  /* never reported */
+} cg_cooldown_different;
+
 /* Phase-1 motion gate parameters. */
 typedef struct cg_motion_gate_config {
     float  t_open;       /* energy threshold to open the gate */
     double k_open_ms;    /* gate opens after exceeding t_open for this many ms */
     float  t_close;      /* energy threshold to close the gate */
     double k_close_ms;   /* gate closes after falling below t_close for this many ms */
-    double cooldown_ms;  /* time after a reported gesture in which another one waits;
+    double cooldown_ms;  /* length of the cooldown after a reported gesture;
                             0 = every recognised gesture is reported at once */
+    cg_cooldown_repeat    cooldown_same_hand;  /* a repeat from the same hand */
+    cg_cooldown_repeat    cooldown_other_hand; /* a repeat from the other hand */
+    cg_cooldown_different cooldown_different;  /* a different gesture, from either hand */
 } cg_motion_gate_config;
 
 /* Phase-2 holds-mode parameters. */
@@ -107,7 +126,7 @@ typedef enum cg_decision_event_kind {
     CG_EVENT_HOLD_COMPLETED    = 3, /* reason: cg_prefix_action */
     CG_EVENT_PHASE3_PREDICTION = 4, /* reason: 0 */
     CG_EVENT_COMMIT_FIRED      = 5, /* reason: cg_commit_gate */
-    /* The cooldown, shared by both hands. A replay does not compare these. */
+    /* The cooldown, shared by both hands. */
     CG_EVENT_COOLDOWN_STARTED   = 6, /* a gesture was reported; reason: 0 */
     CG_EVENT_COOLDOWN_EXPIRED   = 7, /* slot and gesture_id: what opened the window; reason: 0 */
     CG_EVENT_GESTURE_SUPPRESSED = 8  /* a gesture is never reported; reason: cg_suppress_reason */
@@ -148,8 +167,10 @@ typedef enum cg_prefix_action {
 
 typedef enum cg_suppress_reason {
     CG_SUPPRESS_REPLACED       = 0, /* a later gesture in the same window took its place */
-    CG_SUPPRESS_OTHER_HAND     = 1, /* the gesture that opened the window, from the other hand */
-    CG_SUPPRESS_COOLDOWN_RESET = 2  /* it was waiting at cg_recognizer_reset_cooldown */
+    CG_SUPPRESS_OTHER_HAND     = 1, /* the last reported gesture, from the other hand */
+    CG_SUPPRESS_COOLDOWN_RESET = 2, /* it was waiting at cg_recognizer_reset_cooldown */
+    CG_SUPPRESS_SAME_HAND      = 3, /* the last reported gesture, from the same hand */
+    CG_SUPPRESS_DIFFERENT      = 4  /* a different gesture, with CG_COOLDOWN_DIFFERENT_DROP */
 } cg_suppress_reason;
 
 /* A discrete decision. Fields not listed for an event's kind are zero / NULL.
@@ -219,11 +240,17 @@ void cg_recognizer_destroy(cg_recognizer_ref recognizer);
 
 /* Called when a gesture is reported.
  *
- * A reported gesture starts a cooldown window of cooldown_ms. A gesture
- * recognised inside the window waits for its end and is reported by
- * cg_recognizer_tick_timers; a later one takes its place. The gesture that
- * started the window is dropped if the other hand makes it too, so a gesture
- * made with both hands is reported once.
+ * A reported gesture starts a cooldown window of cooldown_ms, shared by both
+ * hands. cooldown_same_hand, cooldown_other_hand and cooldown_different say
+ * what happens to a gesture recognised inside the window. Only one gesture
+ * waits for the end of the window; a later one takes its place. It is reported
+ * by the first shot at or after the end, with a hand or without.
+ *
+ * A hand that held its gesture still is often recognised again when it is
+ * lowered, long after the window. In holds mode such a repeat of the last
+ * reported gesture is dropped too, unless the rule is to wait. It is the
+ * hand's first movement since the gesture, without leaving the view, and no
+ * pose matched in it.
  *
  * context: opaque pointer forwarded to callback.
  * film:    transient cg_handfilm_ref — valid only for the duration of the call.
@@ -300,11 +327,13 @@ void cg_recognizer_process_shot(cg_recognizer_ref    recognizer,
                                  const cg_handshot*   shot,
                                  int                  slot);
 
-/* Tick the cooldown and every hand's T_commit / T_min_buffer timers.
+/* Tick every hand's T_commit / T_min_buffer timers.
  * now: current time (seconds since Unix epoch).
- * Must be called periodically (e.g. every 10 ms) from the same serial queue.
- * Returns 1 if a commit was triggered this tick. A gesture that waited for the
- * end of the cooldown is reported from here too, which does not count. */
+ * Must be called periodically (e.g. every 10 ms) from the same serial queue,
+ * and up to a shot's time before that shot is processed. Ticks do not end the
+ * cooldown: it follows the times of the shots, and a gesture recognised by a
+ * timer counts from its deadline, so how often this is called changes nothing.
+ * Returns 1 if a commit was triggered this tick. */
 int cg_recognizer_tick_timers(cg_recognizer_ref recognizer, double now);
 
 /* Reset all Phase-1 and Phase-2 state of both hands. The cooldown continues. */

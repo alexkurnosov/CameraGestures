@@ -1185,6 +1185,44 @@ TEST(SessionReplay, UnrecordedResetIsMarkedAtTheRowItFollows) {
     cg_session_reader_close(rd);
 }
 
+// Without a gesture model the replay has no cooldown, so a recorded cooldown
+// event is a difference.
+TEST(SessionReplay, ACooldownEventIsComparedAtTheLastRowBeforeItsTime) {
+    ScratchDir tmp;
+    const Feed feed = motionFeed(200, 9, /*two_hands=*/false);
+    const size_t k = 50;
+    cg_recognizer_config cfg = gateConfig();
+    cg_recognizer_ref rec = cg_recognizer_create(&cfg, nullptr);
+    cg_session_recorder_ref r = cg_session_recorder_create(tmp.bundle().c_str());
+    ASSERT_EQ(cg_session_recorder_start(r, rec, nullptr, nullptr), 1);
+    for (size_t i = 0; i < feed.shots.size(); ++i) {
+        cg_session_recorder_record_shot(r, &feed.shots[i]);
+        cg_recognizer_process_shot(rec, &feed.shots[i].shot, feed.shots[i].track_index);
+        if (i != k + 5) continue;
+        // Written later than its time, as the end of a cooldown is.
+        cg_decision_event e{};
+        e.kind       = CG_EVENT_COOLDOWN_EXPIRED;
+        e.gesture_id = "a";
+        e.timestamp  = (feed.shots[k].shot.timestamp + feed.shots[k + 1].shot.timestamp) / 2;
+        cg_session_recorder_append_decision_event(r, &e);
+    }
+    ASSERT_EQ(cg_session_recorder_stop(r), 1);
+    cg_session_recorder_destroy(r);
+    cg_recognizer_destroy(rec);
+
+    cg_session_reader_ref rd = openOrFail(tmp.bundle());
+    ASSERT_NE(rd, nullptr);
+    cg_session_replay_ref rp = replayOrFail(rd);
+    ASSERT_NE(rp, nullptr);
+    const auto d = divergences(rp);
+    ASSERT_EQ(d.size(), 1u);
+    EXPECT_EQ(d[0].first_row, k);
+    EXPECT_EQ(d[0].row_count, 1u);
+    EXPECT_EQ(d[0].fields, static_cast<uint32_t>(CG_DIVERGENCE_EVENTS));
+    cg_session_replay_destroy(rp);
+    cg_session_reader_close(rd);
+}
+
 TEST(SessionReplay, DifferentModelsAreReportedAndTheReplayStillRuns) {
     ScratchDir tmp;
     const fs::path model = tmp.dir / "gesture_model.tflite";

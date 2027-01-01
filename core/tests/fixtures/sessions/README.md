@@ -1,11 +1,11 @@
 # Session fixtures
 
-Real `.cgsession` bundles (format version 2) for the Training App's Sessions tab
+Real `.cgsession` bundles (format version 3) for the Training App's Sessions tab
 and for the reader regression test (`SessionFixtures.*` in `test_session.cpp`).
 They hold hand landmarks only, no images or video.
 
-The films have no capture times (PTS), so neither have these bundles. `replay_rig
---convert` refuses them. After a change of the session format, regenerate them.
+The films have no capture times (PTS), so neither have these bundles. After a change of
+the session format, regenerate them.
 
 | Bundle | Content |
 |---|---|

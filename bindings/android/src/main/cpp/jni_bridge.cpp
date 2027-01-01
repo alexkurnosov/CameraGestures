@@ -272,11 +272,20 @@ Java_com_cameragestures_GestureModelNative_loadPose(
 // ============================================================================
 
 JNIEXPORT jlong JNICALL
-Java_com_cameragestures_RecognizerNative_create(JNIEnv*, jobject, jlong modelHandle) {
+Java_com_cameragestures_RecognizerNative_create(
+    JNIEnv*, jobject, jlong modelHandle, jdouble cooldownMs,
+    jint cooldownSameHand, jint cooldownOtherHand, jint cooldownDifferent)
+{
     auto* model = fromModelHandle(modelHandle);
     auto  cfg   = cg_recognizer_default_config();
     cfg.gate_enabled  = 1;
     cfg.holds_enabled = 1; // used only when the model has a pose model
+    // A negative value keeps the default.
+    auto& gate = cfg.motion_gate;
+    if (cooldownMs >= 0)        gate.cooldown_ms         = cooldownMs;
+    if (cooldownSameHand >= 0)  gate.cooldown_same_hand  = static_cast<cg_cooldown_repeat>(cooldownSameHand);
+    if (cooldownOtherHand >= 0) gate.cooldown_other_hand = static_cast<cg_cooldown_repeat>(cooldownOtherHand);
+    if (cooldownDifferent >= 0) gate.cooldown_different  = static_cast<cg_cooldown_different>(cooldownDifferent);
 
     auto* w = new RecognizerHandle{};
     w->recognizer = cg_recognizer_create(&cfg, model);
