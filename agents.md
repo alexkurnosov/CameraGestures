@@ -68,7 +68,7 @@ The 3-phase orchestration layer. Drives the camera → landmark → buffer → g
 - `HoldDetector` — Phase 2: detects steady poses within a moving segment.
 - `PrefixMatcher` — fires early predictions on high-confidence prefixes.
 
-Configuration parameters are defined in `CameraGestures-server/docs/architecture/parameters.md` (canonical source).
+The default settings are defined in `cg_recognizer_default_config()` in `core/src/CameraGestures.cpp`, and the bindings read them from there. `CameraGestures-server/docs/architecture/parameters.md` describes what each one does.
 
 **Dependencies:** all three lower modules plus nlohmann/json.
 
